@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@furlanetto/hypestream — Live 60 FPS Demo</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0f1016;
+        color: #eef1f8;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        gap: 12px;
+        padding: 16px;
+        box-sizing: border-box;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        background: #181a24;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 14px;
+        padding: 10px 14px;
+      }
+      input, select, button {
+        background: #232635;
+        color: #eef1f8;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+        padding: 7px 12px;
+        font-size: 13px;
+      }
+      button { cursor: pointer; font-weight: 600; }
+      button.primary { background: #ff6a2b; color: #111; border-color: #ff6a2b; }
+      main {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        background: #000;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+        display: grid;
+        place-items: center;
+      }
+      canvas { width: 100%; height: 100%; object-fit: contain; }
+      #hud {
+        position: absolute;
+        top: 12px;
+        left: 12px;
+        background: rgba(0, 0, 0, 0.72);
+        padding: 6px 10px;
+        border-radius: 8px;
+        font-family: monospace;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>@furlanetto/hypestream</strong>
+      <input id="room" value="DEMO" size="8" placeholder="Room" />
+      <input id="name" value="User" size="10" placeholder="Name" />
+      <select id="mode">
+        <option value="motion">Motion (60 fps)</option>
+        <option value="detail">Detail (Crisp text)</option>
+      </select>
+      <button id="shareBtn" class="primary">Share Screen</button>
+      <button id="watchBtn">Watch Room</button>
+      <button id="stopBtn">Stop</button>
+    </header>
+    <main>
+      <canvas id="stage"></canvas>
+      <div id="hud">Idle — open two tabs to test Share + Watch on localhost</div>
+    </main>
+
+    <script type="module">
+      import { buildRelayUrl, shareScreen, watchScreen } from "/dist/client.js";
+
+      const roomEl = document.getElementById("room");
+      const nameEl = document.getElementById("name");
+      const modeEl = document.getElementById("mode");
+      const canvas = document.getElementById("stage");
+      const hud = document.getElementById("hud");
+
+      let pub = null;
+      let sub = null;
+
+      function fmtBps(bps) {
+        return bps >= 1e6 ? `${(bps / 1e6).toFixed(1)} Mbps` : `${Math.round(bps / 1000)} kbps`;
+      }
+
+      document.getElementById("shareBtn").onclick = async () => {
+        pub?.stop();
+        const url = buildRelayUrl("/ws", { room: roomEl.value, name: nameEl.value });
+        pub = await shareScreen({
+          url,
+          owner: nameEl.value,
+          mode: modeEl.value,
+          audio: true,
+          onStats: (s) => {
+            hud.textContent = `TX ${s.width}×${s.height} · ${s.captureFps} cap / ${s.encodedFps} enc fps · ${fmtBps(s.bitrateBps)} · ${s.state} · WASM ${s.wasmAnalyzeUs.toFixed(0)}µs · ${s.viewerCount} viewers`;
+          },
+          onStopped: () => {
+            pub = null;
+            hud.textContent = "Sharing stopped";
+          },
+        });
+      };
+
+      document.getElementById("watchBtn").onclick = async () => {
+        sub?.stop();
+        const url = buildRelayUrl("/ws", { room: roomEl.value, name: nameEl.value });
+        sub = await watchScreen({
+          url,
+          canvas,
+          name: nameEl.value,
+          onStats: (s) => {
+            hud.textContent = `RX ${s.width}×${s.height} · ${s.effectiveFps} fps · ${fmtBps(s.bitrateBps)} · ${s.lagMs} ms · ${s.codec}`;
+          },
+        });
+        await sub.resumeAudio();
+      };
+
+      modeEl.onchange = () => pub?.setMode(modeEl.value);
+
+      document.getElementById("stopBtn").onclick = () => {
+        pub?.stop();
+        sub?.stop();
+        pub = null;
+        sub = null;
+        hud.textContent = "Stopped";
+      };
+    </script>
+  </body>
+</html>
