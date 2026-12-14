@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a playback, encoding, relay, or Discord Activity issue
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly (black screen, codec fallback, high bitrate, lag spike, etc.).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Runtime / Environment
+      multiple: true
+      options:
+        - Chrome / Chromium (Web)
+        - Edge / Brave (Web)
+        - Discord Activity (Windows Desktop)
+        - Discord Activity (Linux Desktop / Wayland / X11)
+        - Discord Activity (macOS Desktop)
+        - Bun Relay Server
+        - Node.js (ws) Relay Server
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "@furlanetto/hypestream version"
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start publisher with mode: "motion"
+        2. Join from viewer on ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: stats
+    attributes:
+      label: Telemetry / Logs (optional)
+      description: Paste relevant PublisherStats / ReceiverStats (codec, fps, bitrateBps, lagMs, state) or console errors.
