@@ -17,16 +17,7 @@ Built to work everywhere on the web, Electron, corporate firewalls, and **Discor
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  Cap["Screen Capture (60 FPS Paced)"] --> Wasm["699 B WASM Analyzer (160x90)"]
-  Wasm --> Ctrl["5-State Adaptive Controller"]
-  Ctrl -->|Static| Skip["Zero-Byte Skip (0 kbps)"]
-  Ctrl -->|Motion or Refine| Enc["WebCodecs VP9/VP8/H.264 CBR (L1T2)"]
-  Enc --> Relay["WebSocket Relay (Bun / Node ws)"]
-  Relay -->|Per-Viewer Layer Shedding| View["Viewer Canvas (60 FPS) + Opus Audio"]
-  View -->|Calibrated Telemetry + Codec Caps| Ctrl
-```
+![HypeStream Architecture](https://raw.githubusercontent.com/Furlanetto-Dev/HypeStream/main/docs/architecture.svg)
 
 ## Benchmarks (1920×1080 @ 60 FPS, Real Chromium)
 

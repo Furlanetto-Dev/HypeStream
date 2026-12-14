@@ -2,6 +2,12 @@
 
 All notable changes to `@furlanetto/hypestream` are documented in this file.
 
+## [0.1.1] - 2026-12-14
+
+### Changed
+
+- Replaced the Mermaid architecture block in `README.md` with a hosted SVG diagram (`docs/architecture.svg`) so it renders cleanly on both GitHub and npmjs.com.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
