@@ -162,4 +162,39 @@ describe("AdaptiveController 5-state machine", () => {
     );
     expect(d.action).toBe("skip");
   });
+
+  test("keeps 30 FPS webcams at full 30 FPS on subtle motion and recovers native 1080p after congestion", () => {
+    const ctrl = new AdaptiveController({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      targetFps: 30,
+      mode: "motion",
+      maxBitrateBps: 1_800_000,
+      minBitrateBps: 450_000,
+    });
+    const clear = { bufferedBytes: 0, encodeQueueSize: 0, congestionLevel: 0 as const, viewerCount: 5 };
+    ctrl.decide(makeAnalysis({ changedTiles: 144, changedRatio: 1, meanSad: 30, sceneCut: true }), clear, 0);
+
+    // Subtle webcam face movement (< 4% tiles, low SAD) must NEVER halve 30 FPS to 15 FPS
+    const subtleFace = makeAnalysis({ changedTiles: 3, changedRatio: 3 / 144, meanSad: 1.0 });
+    for (let i = 1; i <= 6; i++) {
+      expect(ctrl.decide(subtleFace, clear, i * 33.3).action).toBe("encode");
+    }
+
+    // Even if severe congestion steps down resolution on a camera, clearing congestion recovers back to 1080p!
+    const active = makeAnalysis({ changedTiles: 80, changedRatio: 0.55, meanSad: 18 });
+    const congested = { bufferedBytes: 300_000, encodeQueueSize: 2, congestionLevel: 3 as const, viewerCount: 5 };
+    let steppedDown = false;
+    for (let t = 500; t <= 4000; t += 300) {
+      const d = ctrl.decide(active, congested, t);
+      if (d.targetHeight < 1080) steppedDown = true;
+    }
+    expect(steppedDown).toBe(true);
+
+    let recoveredHeight = 0;
+    for (let t = 4500; t <= 12_000; t += 300) {
+      recoveredHeight = ctrl.decide(active, clear, t).targetHeight;
+    }
+    expect(recoveredHeight).toBe(1080);
+  });
 });

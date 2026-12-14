@@ -191,8 +191,8 @@ export class HypeStreamPublisher {
     const dims = this.readSourceDimensions();
     this.lastDims = dims;
 
-    const defaultMaxBitrate = this.kind === "camera" ? 900_000 : this.mode === "motion" ? 2_800_000 : 1_800_000;
-    const defaultMinBitrate = this.kind === "camera" ? 220_000 : 400_000;
+    const defaultMaxBitrate = this.kind === "camera" ? 1_800_000 : this.mode === "motion" ? 2_800_000 : 1_800_000;
+    const defaultMinBitrate = this.kind === "camera" ? 450_000 : 400_000;
     const maxBitrate = this.opts.maxBitrateBps ?? defaultMaxBitrate;
     const minBitrate = this.opts.minBitrateBps ?? defaultMinBitrate;
     this.selected = await selectEncoderCodec({

@@ -201,8 +201,9 @@ export class AdaptiveController {
             : 0.82;
         this.currentBitrateBps = Math.max(this.minBitrateBps, Math.round(this.currentBitrateBps * factor));
         // Only downscale resolution during high motion (games/video) so UI/text apps (Blender, IDEs) stay native 1080p!
+        const downscaleThreshold = Math.min(1_350_000, Math.round(this.maxBitrateBps * 0.52));
         const allowDownscale = congested && this.mode === "motion" && (analysis.changedRatio > 0.22 || uplinkSevere);
-        if (allowDownscale && this.currentBitrateBps < 1_350_000 && this.ladderIndex < RESOLUTION_LADDER.length - 1) {
+        if (allowDownscale && this.currentBitrateBps < downscaleThreshold && this.ladderIndex < RESOLUTION_LADDER.length - 1) {
           this.ladderIndex++;
         }
       } else {
@@ -234,9 +235,10 @@ export class AdaptiveController {
         }
 
         // Recover resolution ladder promptly after 1 s of clear pipe (or immediately when low motion returns).
+        const recoverThreshold = Math.min(1_200_000, Math.round(this.maxBitrateBps * 0.48));
         if (
           this.ladderIndex > 0 &&
-          ((nowMs - this.congestionClearSinceMs >= 1000 && this.currentBitrateBps >= 1_200_000) ||
+          ((nowMs - this.congestionClearSinceMs >= 1000 && this.currentBitrateBps >= recoverThreshold) ||
             (analysis.changedRatio <= 0.12 && nowMs - this.congestionClearSinceMs >= 500))
         ) {
           this.ladderIndex--;
@@ -326,9 +328,14 @@ export class AdaptiveController {
     }
 
     // 5. Content-Adaptive VFR: micro-UI updates (<= 4% screen, subtle hover/clock) pace cleanly at 30 FPS
-    // to halve data usage; real cursor/scroll/3D/game motion stays locked at full 60 FPS!
+    // on 60 FPS screen shares; never halve 30 FPS webcams down to choppy 15 FPS!
     const isMicroMotion =
-      !this.forceKey && !analysis.sceneCut && analysis.changedRatio > 0 && analysis.changedRatio <= 0.04 && analysis.meanSad < 2.2;
+      this.targetFps >= 45 &&
+      !this.forceKey &&
+      !analysis.sceneCut &&
+      analysis.changedRatio > 0 &&
+      analysis.changedRatio <= 0.04 &&
+      analysis.meanSad < 2.2;
     if (isMicroMotion) {
       this.microMotionToggle = !this.microMotionToggle;
       if (this.microMotionToggle) {

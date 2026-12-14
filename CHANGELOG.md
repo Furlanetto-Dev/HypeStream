@@ -2,6 +2,14 @@
 
 All notable changes to `@furlanetto/hypestream` are documented in this file.
 
+## [0.2.1] - 2026-12-14
+
+### Fixed
+
+- **30 FPS webcams never halve to 15 FPS:** Micro-motion VFR halving now applies only to high-FPS (`>= 45 fps`) screen shares, keeping 30 FPS webcams smooth.
+- **Proportional resolution recovery:** Scaled `AdaptiveController` downscale/recovery bitrate thresholds proportionally to `maxBitrateBps` so webcams never get stuck below native resolution after a brief congestion blip.
+- **Full HD 1080p camera defaults:** `shareCamera()` now defaults to `1920×1080 @ 30 fps` (`1.8 Mbps` ceiling, `450 kbps` floor).
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

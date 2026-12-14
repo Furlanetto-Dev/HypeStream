@@ -178,20 +178,20 @@ export async function shareScreen(options: ShareScreenOptions): Promise<ShareScr
 export interface ShareCameraOptions extends Omit<PublisherOptions, "wsUrl" | "source" | "kind"> {
   /** WebSocket relay URL (e.g. `ws://localhost:3001/ws?room=demo` or from `buildRelayUrl()`). */
   url: string;
-  /** Optional existing MediaStream; if omitted, calls `getUserMedia()` at 720p30. */
+  /** Optional existing MediaStream; if omitted, calls `getUserMedia()` at 1080p30. */
   source?: MediaStream;
   /** Optional camera `deviceId` to open via `getUserMedia()`. */
   deviceId?: string;
-  /** Ideal camera width (default: `1280`). */
+  /** Ideal camera width (default: `1920`). */
   idealWidth?: number;
-  /** Ideal camera height (default: `720`). */
+  /** Ideal camera height (default: `1080`). */
   idealHeight?: number;
   /** Target camera FPS (default: `30`). */
   targetFps?: number;
 }
 
 /**
- * One-call helper to capture a webcam at 720p 30 FPS (default ~400–800 kbps) and stream it over
+ * One-call helper to capture a webcam at Full HD 1080p 30 FPS and stream it over
  * a HypeStream WebSocket relay without WebRTC.
  */
 export async function shareCamera(options: ShareCameraOptions): Promise<ShareScreenSession> {
@@ -199,8 +199,8 @@ export async function shareCamera(options: ShareCameraOptions): Promise<ShareScr
     url,
     source: providedSource,
     deviceId,
-    idealWidth = 1280,
-    idealHeight = 720,
+    idealWidth = 1920,
+    idealHeight = 1080,
     targetFps = 30,
     onStopped,
     ...rest
@@ -229,8 +229,8 @@ export async function shareCamera(options: ShareCameraOptions): Promise<ShareScr
     ...rest,
     kind: "camera",
     targetFps,
-    maxBitrateBps: rest.maxBitrateBps ?? 900_000,
-    minBitrateBps: rest.minBitrateBps ?? 220_000,
+    maxBitrateBps: rest.maxBitrateBps ?? 1_800_000,
+    minBitrateBps: rest.minBitrateBps ?? 450_000,
     wsUrl: url,
     source,
     onStopped: () => {
