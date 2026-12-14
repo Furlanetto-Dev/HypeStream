@@ -6,7 +6,22 @@
  * plug-and-play adapters for Bun and Node.js (`ws`).
  */
 
-export {
+import {
+  attachNodeWebSocketRelay,
+  type NodeIncomingRequestLike,
+  type NodeRelayOptions,
+  type NodeWebSocketLike,
+  type NodeWebSocketServerLike,
+} from "@/adapters/node";
+import {
+  createBunRelayHandler,
+  type BunRelayHandler,
+  type BunRelayOptions,
+  type BunServerWebSocketLike,
+  type BunUpgradeServer,
+  type RelayClientIdentity,
+} from "@/adapters/bun";
+import {
   MAX_RELAY_PACKET,
   ScreenRelay,
   SHED_T1_BYTES,
@@ -15,18 +30,27 @@ export {
   type RelayMetrics,
   type RelaySocket,
 } from "@/relay";
-export {
-  createBunRelayHandler,
-  type BunRelayHandler,
-  type BunRelayOptions,
-  type BunServerWebSocketLike,
-  type BunUpgradeServer,
-  type RelayClientIdentity,
-} from "@/adapters/bun";
+
 export {
   attachNodeWebSocketRelay,
-  type NodeIncomingRequestLike,
-  type NodeRelayOptions,
-  type NodeWebSocketLike,
-  type NodeWebSocketServerLike,
-} from "@/adapters/node";
+  createBunRelayHandler,
+  MAX_RELAY_PACKET,
+  ScreenRelay,
+  SHED_T1_BYTES,
+  SHED_T2_BYTES,
+  SKIP_ALL_BYTES,
+};
+
+export type {
+  BunRelayHandler,
+  BunRelayOptions,
+  BunServerWebSocketLike,
+  BunUpgradeServer,
+  NodeIncomingRequestLike,
+  NodeRelayOptions,
+  NodeWebSocketLike,
+  NodeWebSocketServerLike,
+  RelayClientIdentity,
+  RelayMetrics,
+  RelaySocket,
+};
