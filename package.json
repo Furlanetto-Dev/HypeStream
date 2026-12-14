@@ -18,6 +18,14 @@
   ],
   "license": "MIT",
   "author": "Furlanetto-Dev",
+  "homepage": "https://github.com/Furlanetto-Dev/HypeStream#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Furlanetto-Dev/HypeStream.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Furlanetto-Dev/HypeStream/issues"
+  },
   "type": "module",
   "publishConfig": {
     "access": "public"

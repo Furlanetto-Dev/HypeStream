@@ -1,5 +1,11 @@
 # @furlanetto/hypestream
 
+[![CI](https://github.com/Furlanetto-Dev/HypeStream/actions/workflows/ci.yml/badge.svg)](https://github.com/Furlanetto-Dev/HypeStream/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/%40furlanetto%2Fhypestream?color=cb3837)](https://www.npmjs.com/package/@furlanetto/hypestream)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](https://github.com/Furlanetto-Dev/HypeStream/blob/main/package.json)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](https://www.typescriptlang.org/)
+[![License: MIT](https://img.shields.io/github/license/Furlanetto-Dev/HypeStream)](https://github.com/Furlanetto-Dev/HypeStream/blob/main/LICENSE)
+
 Zero-dependency **60 FPS screen sharing over WebSockets + WebCodecs + WebAssembly**.
 Built to work everywhere on the web, Electron, corporate firewalls, and **Discord Activities** where WebRTC (`RTCPeerConnection`) is blocked or unavailable.
 
@@ -109,6 +115,8 @@ await viewer.resumeAudio();
 ## Documentation & Examples
 
 - **Full Usage Guide (Vanilla JS, React, Discord Activities, Auth, Troubleshooting):** [docs/GUIDE.md](docs/GUIDE.md)
+- **Contributing Guide:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 - **Try the live 2-tab demo locally:**
   ```bash
   bun install && bun run build && bun run example

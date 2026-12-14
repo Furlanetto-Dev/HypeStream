@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to `@furlanetto/hypestream` are documented in this file.
+
+## [0.1.0] - 2026-12-14
+
+### Added
+
+- **Zero-dependency WebSocket + WebCodecs + WebAssembly 60 FPS screen sharing engine** with subpath exports (`@furlanetto/hypestream`, `/client`, `/server`, `/protocol`).
+- **699-byte embedded WASM frame analyzer** (`WasmFrameAnalyzer`) for ~75-90 µs motion, dirty-tile, text-edge, scene-cut, and PSNR analysis.
+- **5-state adaptive bitrate controller** (`AdaptiveController`) with 0 kbps static skip, progressive native-1080p refinement, 30/60 FPS content-adaptive VFR, `720p` minimum resolution floor, and closed-loop bitrate governor.
+- **VP9/VP8-first cross-OS codec negotiation** (`H.264` fallback) with live viewer capability intersection and runtime software-decode recovery.
+- **Opus audio capture & playback** over the same WebSocket connection.
+- **Dynacast zero-copy relay** (`ScreenRelay`) with 0-viewer upload pause, per-viewer `L1T2`/`L1T3` temporal layer shedding, and plug-and-play adapters for `Bun.serve()` and Node.js `ws`.
+- **Developer documentation & demos:** `README.md`, `docs/GUIDE.md`, and runnable Bun, Node, and browser examples.
