@@ -47,9 +47,12 @@ export {
 } from "@/controller";
 export { HypeStreamPublisher, type PublisherOptions, type PublisherStats } from "@/publisher";
 export { HypeStreamReceiver, type ReceiverOptions, type ReceiverStats } from "@/receiver";
+export { HypeStreamRoomClient, type RoomClientOptions, type WatchStreamOptions } from "@/room-client";
 export type {
+  RoomParticipant,
   StreamAudioConfig,
   StreamConfigPayload,
+  StreamKind,
   StreamStateCode,
   StreamStateName,
   StreamSummary,
@@ -165,6 +168,87 @@ export async function shareScreen(options: ShareScreenOptions): Promise<ShareScr
   return {
     publisher,
     stream: ownedStream ?? (providedSource instanceof MediaStream ? providedSource : null),
+    streamId: publisher.id,
+    setMode: (mode) => publisher.setMode(mode),
+    setSimulatedCapBps: (bps) => publisher.setSimulatedCapBps(bps),
+    stop: () => publisher.stop(),
+  };
+}
+
+export interface ShareCameraOptions extends Omit<PublisherOptions, "wsUrl" | "source" | "kind"> {
+  /** WebSocket relay URL (e.g. `ws://localhost:3001/ws?room=demo` or from `buildRelayUrl()`). */
+  url: string;
+  /** Optional existing MediaStream; if omitted, calls `getUserMedia()` at 720p30. */
+  source?: MediaStream;
+  /** Optional camera `deviceId` to open via `getUserMedia()`. */
+  deviceId?: string;
+  /** Ideal camera width (default: `1280`). */
+  idealWidth?: number;
+  /** Ideal camera height (default: `720`). */
+  idealHeight?: number;
+  /** Target camera FPS (default: `30`). */
+  targetFps?: number;
+}
+
+/**
+ * One-call helper to capture a webcam at 720p 30 FPS (default ~400–800 kbps) and stream it over
+ * a HypeStream WebSocket relay without WebRTC.
+ */
+export async function shareCamera(options: ShareCameraOptions): Promise<ShareScreenSession> {
+  const {
+    url,
+    source: providedSource,
+    deviceId,
+    idealWidth = 1280,
+    idealHeight = 720,
+    targetFps = 30,
+    onStopped,
+    ...rest
+  } = options;
+
+  let ownedStream: MediaStream | null = null;
+  const source: MediaStream =
+    providedSource ??
+    (ownedStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+        width: { ideal: idealWidth },
+        height: { ideal: idealHeight },
+        frameRate: { ideal: targetFps },
+      },
+      audio: false,
+    }));
+
+  const releaseOwnedTracks = () => {
+    if (!ownedStream) return;
+    for (const track of ownedStream.getTracks()) track.stop();
+    ownedStream = null;
+  };
+
+  const publisher = new HypeStreamPublisher({
+    ...rest,
+    kind: "camera",
+    targetFps,
+    maxBitrateBps: rest.maxBitrateBps ?? 900_000,
+    minBitrateBps: rest.minBitrateBps ?? 220_000,
+    wsUrl: url,
+    source,
+    onStopped: () => {
+      releaseOwnedTracks();
+      onStopped?.();
+    },
+  });
+
+  try {
+    await publisher.start();
+  } catch (err) {
+    releaseOwnedTracks();
+    throw err;
+  }
+
+  return {
+    publisher,
+    stream: ownedStream ?? providedSource ?? null,
     streamId: publisher.id,
     setMode: (mode) => publisher.setMode(mode),
     setSimulatedCapBps: (bps) => publisher.setSimulatedCapBps(bps),

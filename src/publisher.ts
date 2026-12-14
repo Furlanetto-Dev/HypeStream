@@ -18,6 +18,7 @@ import {
   nowStampMs,
   STATE_CODES,
   type StreamConfigPayload,
+  type StreamKind,
   type StreamStateName,
 } from "@/protocol";
 
@@ -51,9 +52,12 @@ export interface PublisherOptions {
   source: MediaStream | HTMLCanvasElement;
   owner: string;
   label?: string;
+  /** Stream kind: `"screen"` (default 1080p60) or `"camera"` (default 720p30 webcam profile). */
+  kind?: StreamKind;
   mode?: ScreenShareMode;
   targetFps?: number;
   maxBitrateBps?: number;
+  minBitrateBps?: number;
   streamId?: number;
   /** Optional simulated bandwidth cap in bps (enforces a token-bucket uplink throttle to test adaptation). */
   simulatedCapBps?: number;
@@ -89,6 +93,7 @@ export class HypeStreamPublisher {
   private congestionLevel: 0 | 1 | 2 | 3 = 0;
   private simulatedCapBps: number | undefined;
   private mode: ScreenShareMode;
+  private kind: StreamKind;
   private targetFps: number;
   /** Monotonic microsecond clock fed to VideoEncoder so libvpx never inflates frame budgets after static skips. */
   private encoderTimeUs = 0;
@@ -139,8 +144,9 @@ export class HypeStreamPublisher {
 
   constructor(private opts: PublisherOptions) {
     this.streamId = opts.streamId ?? (Math.floor(Math.random() * 60000) + 1);
+    this.kind = opts.kind ?? "screen";
     this.mode = opts.mode ?? "motion";
-    this.targetFps = opts.targetFps ?? 60;
+    this.targetFps = opts.targetFps ?? (this.kind === "camera" ? 30 : 60);
     this.simulatedCapBps = opts.simulatedCapBps;
     if (opts.alwaysEncode) this.viewerCount = 1;
 
@@ -185,7 +191,10 @@ export class HypeStreamPublisher {
     const dims = this.readSourceDimensions();
     this.lastDims = dims;
 
-    const maxBitrate = this.opts.maxBitrateBps ?? (this.mode === "motion" ? 2_800_000 : 1_800_000);
+    const defaultMaxBitrate = this.kind === "camera" ? 900_000 : this.mode === "motion" ? 2_800_000 : 1_800_000;
+    const defaultMinBitrate = this.kind === "camera" ? 220_000 : 400_000;
+    const maxBitrate = this.opts.maxBitrateBps ?? defaultMaxBitrate;
+    const minBitrate = this.opts.minBitrateBps ?? defaultMinBitrate;
     this.selected = await selectEncoderCodec({
       width: dims.width,
       height: dims.height,
@@ -202,6 +211,7 @@ export class HypeStreamPublisher {
       targetFps: this.targetFps,
       mode: this.mode,
       maxBitrateBps: maxBitrate,
+      minBitrateBps: minBitrate,
       scalabilityMode: this.selected.scalabilityMode,
     });
     this.lastTargetBitrate = Math.round(maxBitrate * 0.6);
@@ -474,8 +484,9 @@ export class HypeStreamPublisher {
           fps: this.targetFps,
           scalabilityMode: this.selected.scalabilityMode,
           mode: this.mode,
+          kind: this.kind,
           owner: this.opts.owner,
-          label: this.opts.label ?? "Screen 1",
+          label: this.opts.label ?? (this.kind === "camera" ? `Camera (${this.opts.owner})` : "Screen 1"),
           audio,
         },
       }),

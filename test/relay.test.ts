@@ -222,4 +222,127 @@ describe("ScreenRelay Bun WebSocket fan-out & temporal layer shedding", () => {
     );
     expect(pub.decoded().find((p) => p.t === "codec_caps")).toEqual({ t: "codec_caps", streamId: 1, codecs: ["vp8"] });
   });
+
+  test("tracks camera + screen kinds and deduplicates participants across viewer + browser transmitter sockets", () => {
+    const relay = new ScreenRelay(() => 1000);
+    const aliceActivity = new FakeSocket();
+    const aliceTransmitter = new FakeSocket();
+    const bob = new FakeSocket();
+
+    relay.open(aliceActivity, "WEBCAM", "Alice");
+    relay.open(bob, "WEBCAM", "Bob");
+    relay.open(aliceTransmitter, "WEBCAM", "Alice");
+
+    relay.message(
+      aliceActivity,
+      encodePacket({
+        t: "hello",
+        codecs: ["vp09.00.41.08"],
+        audio: ["opus"],
+        maxWidth: 1920,
+        maxHeight: 1080,
+        name: "Alice",
+        avatar: "https://cdn.discordapp.com/avatars/1/a.png",
+      }),
+    );
+
+    // Alice publishes both a 720p30 camera (streamId=10) and a 1080p60 screen (streamId=11)
+    relay.message(
+      aliceTransmitter,
+      encodePacket({
+        t: "config",
+        config: {
+          streamId: 10,
+          kind: "camera",
+          codec: "vp09.00.41.08",
+          width: 1280,
+          height: 720,
+          fps: 30,
+          scalabilityMode: "L1T2",
+          mode: "motion",
+          owner: "Alice",
+          label: "Câmera de Alice",
+          audio: null,
+        },
+      }),
+    );
+    relay.message(
+      aliceTransmitter,
+      encodePacket({
+        t: "config",
+        config: {
+          streamId: 11,
+          kind: "screen",
+          codec: "vp09.00.41.08",
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          scalabilityMode: "L1T2",
+          mode: "motion",
+          owner: "Alice",
+          label: "Tela de Alice",
+          audio: null,
+        },
+      }),
+    );
+
+    const states = bob.decoded().filter((p) => p.t === "room_state");
+    const last = states[states.length - 1];
+    expect(last?.t).toBe("room_state");
+    if (last?.t === "room_state") {
+      // Alice opened 2 sockets (Activity + transmitter), so deduplicated participants = 2 (Alice, Bob)
+      expect(last.viewers).toBe(2);
+      expect(last.participants).toEqual([
+        { name: "Alice", avatar: "https://cdn.discordapp.com/avatars/1/a.png" },
+        { name: "Bob" },
+      ]);
+      expect(last.streams.map((s) => ({ id: s.streamId, kind: s.kind, fps: s.fps }))).toEqual([
+        { id: 10, kind: "camera", fps: 30 },
+        { id: 11, kind: "screen", fps: 60 },
+      ]);
+    }
+
+    // Bob can watch BOTH stream 10 (camera) and stream 11 (screen) simultaneously on one socket
+    bob.clear();
+    relay.message(bob, encodePacket({ t: "watch", streamId: 10, watch: true }));
+    relay.message(bob, encodePacket({ t: "watch", streamId: 11, watch: true }));
+    bob.clear();
+
+    const camKey = encodePacket({
+      t: "video",
+      streamId: 10,
+      seq: 1,
+      timestampMs: 1000,
+      width: 1280,
+      height: 720,
+      quality: 90,
+      key: true,
+      temporalLayer: 0,
+      refinement: false,
+      sceneCut: false,
+      data: new Uint8Array([1, 2, 3]),
+    });
+    const screenKey = encodePacket({
+      t: "video",
+      streamId: 11,
+      seq: 1,
+      timestampMs: 1000,
+      width: 1920,
+      height: 1080,
+      quality: 95,
+      key: true,
+      temporalLayer: 0,
+      refinement: false,
+      sceneCut: false,
+      data: new Uint8Array([4, 5, 6]),
+    });
+    relay.message(aliceTransmitter, camKey);
+    relay.message(aliceTransmitter, screenKey);
+
+    const receivedIds = bob
+      .decoded()
+      .filter((p) => p.t === "video")
+      .map((p) => (p.t === "video" ? p.streamId : -1));
+    expect(receivedIds).toEqual([10, 11]);
+  });
 });

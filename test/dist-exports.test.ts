@@ -24,10 +24,14 @@ describe("Built dist/ package exports", () => {
     const protoMod = await import(pathToFileURL(join(DIST_DIR, "protocol.js")).href);
 
     expect(typeof rootMod.shareScreen).toBe("function");
+    expect(typeof rootMod.shareCamera).toBe("function");
     expect(typeof rootMod.watchScreen).toBe("function");
+    expect(typeof rootMod.HypeStreamRoomClient).toBe("function");
     expect(typeof rootMod.createBunRelayHandler).toBe("function");
     expect(typeof clientMod.HypeStreamPublisher).toBe("function");
     expect(typeof clientMod.HypeStreamReceiver).toBe("function");
+    expect(typeof clientMod.HypeStreamRoomClient).toBe("function");
+    expect(typeof clientMod.shareCamera).toBe("function");
     expect(typeof clientMod.WasmFrameAnalyzer).toBe("function");
     expect(typeof serverMod.ScreenRelay).toBe("function");
     expect(typeof serverMod.attachNodeWebSocketRelay).toBe("function");

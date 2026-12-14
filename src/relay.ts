@@ -31,6 +31,7 @@ import {
   PKT_AUDIO,
   PKT_HEARTBEAT,
   PKT_VIDEO,
+  type RoomParticipant,
   type StreamConfigPayload,
   type StreamSummary,
 } from "@/protocol";
@@ -50,6 +51,7 @@ const KEY_REQ_COOLDOWN_MS = 450;
 interface ViewerState {
   ws: RelaySocket;
   name: string;
+  avatar?: string;
   codecs: string[];
   watching: Set<number>;
   /** Per-stream severe-congestion skip flag (waiting for next IDR keyframe). */
@@ -132,7 +134,7 @@ export class ScreenRelay {
     };
     room.clients.set(ws, viewer);
     this.socketRoom.set(ws, room);
-    this.sendRoomState(room, ws);
+    this.broadcastRoomState(room);
   }
 
   message(ws: RelaySocket, data: string | Uint8Array): void {
@@ -182,13 +184,25 @@ export class ScreenRelay {
     switch (pkt.t) {
       case "hello": {
         client.codecs = pkt.codecs;
-        if (pkt.name) client.name = pkt.name;
+        let profileChanged = false;
+        if (pkt.name && pkt.name !== client.name) {
+          client.name = pkt.name;
+          profileChanged = true;
+        }
+        if (pkt.avatar && pkt.avatar !== client.avatar) {
+          client.avatar = pkt.avatar;
+          profileChanged = true;
+        }
         // Re-negotiate common codecs for any stream this client is currently watching (handles runtime fallback!).
         for (const sid of client.watching) {
           const stream = room.streams.get(sid);
           if (stream) this.sendCodecCapsToPublisher(stream);
         }
-        this.sendRoomState(room, ws);
+        if (profileChanged) {
+          this.broadcastRoomState(room);
+        } else {
+          this.sendRoomState(room, ws);
+        }
         break;
       }
       case "config": {
@@ -420,10 +434,12 @@ export class ScreenRelay {
   private buildRoomState(room: RoomBucket): Uint8Array<ArrayBuffer> {
     const streams: StreamSummary[] = [];
     for (const s of room.streams.values()) {
+      const kind = s.config.kind === "camera" ? "camera" : "screen";
       streams.push({
         streamId: s.streamId,
         owner: s.config.owner,
-        label: s.config.label ?? `Screen ${s.streamId}`,
+        label: s.config.label ?? (kind === "camera" ? `Camera (${s.config.owner})` : `Screen ${s.streamId}`),
+        kind,
         codec: s.config.codec,
         width: s.config.width,
         height: s.config.height,
@@ -432,7 +448,24 @@ export class ScreenRelay {
         viewers: s.subscribers.size,
       });
     }
-    return encodePacket({ t: "room_state", streams, viewers: room.clients.size });
+    const participantMap = new Map<string, RoomParticipant>();
+    for (const c of room.clients.values()) {
+      const clean = c.name.trim() || "Guest";
+      const key = clean.toLowerCase();
+      const prev = participantMap.get(key);
+      if (!prev) {
+        participantMap.set(key, c.avatar ? { name: clean, avatar: c.avatar } : { name: clean });
+      } else if (!prev.avatar && c.avatar) {
+        prev.avatar = c.avatar;
+      }
+    }
+    const participants = [...participantMap.values()];
+    return encodePacket({
+      t: "room_state",
+      streams,
+      viewers: participants.length,
+      participants,
+    });
   }
 
   private sendRoomState(room: RoomBucket, ws: RelaySocket): void {

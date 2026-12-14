@@ -59,6 +59,13 @@ export const STATE_CODES: Record<StreamStateName, StreamStateCode> = {
   congested: 4,
 };
 
+export type StreamKind = "screen" | "camera";
+
+export interface RoomParticipant {
+  name: string;
+  avatar?: string;
+}
+
 export interface StreamAudioConfig {
   codec: "opus";
   sampleRate: 48000;
@@ -73,6 +80,7 @@ export interface StreamConfigPayload {
   fps: number;
   scalabilityMode: "L1T3" | "L1T2" | "none";
   mode: "motion" | "detail";
+  kind?: StreamKind;
   owner: string;
   label?: string;
   audio: StreamAudioConfig | null;
@@ -82,6 +90,7 @@ export interface StreamSummary {
   streamId: number;
   owner: string;
   label: string;
+  kind?: StreamKind;
   codec: string;
   width: number;
   height: number;
@@ -98,6 +107,7 @@ export type WirePacket =
       maxWidth: number;
       maxHeight: number;
       name: string;
+      avatar?: string;
     }
   | {
       t: "config";
@@ -146,6 +156,7 @@ export type WirePacket =
       t: "room_state";
       streams: StreamSummary[];
       viewers: number;
+      participants?: RoomParticipant[];
     }
   | {
       t: "watch";
@@ -190,11 +201,16 @@ export function encodePacket(pkt: WirePacket): Uint8Array<ArrayBuffer> {
         maxWidth: pkt.maxWidth,
         maxHeight: pkt.maxHeight,
         name: pkt.name,
+        ...(pkt.avatar ? { avatar: pkt.avatar } : {}),
       });
     case "config":
       return encodeJsonPacket(PKT_CONFIG, pkt.config);
     case "room_state":
-      return encodeJsonPacket(PKT_ROOM_STATE, { streams: pkt.streams, viewers: pkt.viewers });
+      return encodeJsonPacket(PKT_ROOM_STATE, {
+        streams: pkt.streams,
+        viewers: pkt.viewers,
+        ...(pkt.participants ? { participants: pkt.participants } : {}),
+      });
     case "video": {
       const out = new Uint8Array(VIDEO_HEADER_BYTES + pkt.data.byteLength);
       const view = new DataView(out.buffer);
@@ -281,6 +297,7 @@ export function decodePacket(buf: Uint8Array): WirePacket | null {
         maxWidth: typeof body.maxWidth === "number" ? body.maxWidth : 1920,
         maxHeight: typeof body.maxHeight === "number" ? body.maxHeight : 1080,
         name: typeof body.name === "string" ? body.name : "Viewer",
+        ...(typeof body.avatar === "string" && body.avatar ? { avatar: body.avatar } : {}),
       };
     }
     case PKT_CONFIG: {
@@ -296,6 +313,7 @@ export function decodePacket(buf: Uint8Array): WirePacket | null {
           fps: typeof body.fps === "number" ? body.fps : 60,
           scalabilityMode: body.scalabilityMode ?? "none",
           mode: body.mode === "detail" ? "detail" : "motion",
+          ...(body.kind === "camera" || body.kind === "screen" ? { kind: body.kind } : {}),
           owner: typeof body.owner === "string" ? body.owner : "Host",
           label: typeof body.label === "string" ? body.label : undefined,
           audio: body.audio ?? null,
@@ -303,9 +321,21 @@ export function decodePacket(buf: Uint8Array): WirePacket | null {
       };
     }
     case PKT_ROOM_STATE: {
-      const body = decodeJsonBody(buf) as { streams?: StreamSummary[]; viewers?: number } | null;
+      const body = decodeJsonBody(buf) as {
+        streams?: StreamSummary[];
+        viewers?: number;
+        participants?: RoomParticipant[];
+      } | null;
       if (!body || !Array.isArray(body.streams)) return null;
-      return { t: "room_state", streams: body.streams, viewers: typeof body.viewers === "number" ? body.viewers : 0 };
+      const participants = Array.isArray(body.participants)
+        ? body.participants.filter((p): p is RoomParticipant => !!p && typeof p.name === "string")
+        : undefined;
+      return {
+        t: "room_state",
+        streams: body.streams,
+        viewers: typeof body.viewers === "number" ? body.viewers : 0,
+        ...(participants ? { participants } : {}),
+      };
     }
     case PKT_VIDEO: {
       if (buf.byteLength < VIDEO_HEADER_BYTES) return null;

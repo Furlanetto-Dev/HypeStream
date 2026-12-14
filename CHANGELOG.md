@@ -2,6 +2,14 @@
 
 All notable changes to `@furlanetto/hypestream` are documented in this file.
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- **Webcam streaming (`kind: "camera"` + `shareCamera()`):** Default 720p @ 30 FPS camera profile (`900 kbps` ceiling, `220 kbps` floor) with zero WebRTC.
+- **Multi-stream room client (`HypeStreamRoomClient`):** Decode one screen share + multiple simultaneous webcams over a single WebSocket, with zero-flash `attachCanvas()` hot-swapping when tiles move between grid and pinned strip layouts.
+- **Room participant presence (`participants` in `room_state`):** Deduplicated participant names and optional avatars so room UIs can display everyone's avatar tiles even with cameras off.
+
 ## [0.1.1] - 2026-12-14
 
 ### Changed
