@@ -1,0 +1,225 @@
+import { describe, expect, test } from "bun:test";
+import { ScreenRelay, SHED_T1_BYTES, SHED_T2_BYTES, SKIP_ALL_BYTES, type RelaySocket } from "@/relay";
+import { decodePacket, encodePacket, type WirePacket } from "@/protocol";
+
+class FakeSocket implements RelaySocket {
+  sent: Uint8Array[] = [];
+  closed = false;
+  buffered = 0;
+
+  send(data: Uint8Array): number {
+    this.sent.push(data.slice());
+    return data.byteLength;
+  }
+  close(): void {
+    this.closed = true;
+  }
+  getBufferedAmount(): number {
+    return this.buffered;
+  }
+  decoded(): WirePacket[] {
+    return this.sent.map((b) => decodePacket(b)!).filter(Boolean);
+  }
+  clear(): void {
+    this.sent = [];
+  }
+}
+
+describe("ScreenRelay Bun WebSocket fan-out & temporal layer shedding", () => {
+  test("notifies publisher on viewer subscribe/unsubscribe (Dynacast gating) and sends cached config + key_req", () => {
+    let clock = 1000;
+    const relay = new ScreenRelay(() => clock);
+    const pub = new FakeSocket();
+    const sub = new FakeSocket();
+
+    relay.open(pub, "ABC-DEF", "Host");
+    relay.open(sub, "ABC-DEF", "Viewer");
+    pub.clear();
+    sub.clear();
+
+    // Publisher announces stream 1
+    relay.message(
+      pub,
+      encodePacket({
+        t: "config",
+        config: {
+          streamId: 1,
+          codec: "vp09.00.41.08",
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          scalabilityMode: "L1T2",
+          mode: "motion",
+          owner: "Host",
+          audio: null,
+        },
+      }),
+    );
+
+    // Publisher starts with viewerCount = 0
+    const pubPkts = pub.decoded();
+    expect(pubPkts.some((p) => p.t === "telemetry" && p.viewerCount === 0)).toBe(true);
+    // Viewer received room_state listing stream 1
+    expect(sub.decoded().some((p) => p.t === "room_state" && p.streams.length === 1)).toBe(true);
+
+    pub.clear();
+    sub.clear();
+
+    // Viewer watches stream 1 → receives cached CONFIG; publisher receives KEY_REQ + viewerCount=1
+    relay.message(sub, encodePacket({ t: "watch", streamId: 1, watch: true }));
+    expect(sub.decoded().some((p) => p.t === "config" && p.config.streamId === 1)).toBe(true);
+    expect(pub.decoded().some((p) => p.t === "key_req" && p.streamId === 1)).toBe(true);
+    expect(pub.decoded().some((p) => p.t === "telemetry" && p.viewerCount === 1)).toBe(true);
+
+    // Viewer unwatches → publisher notified viewerCount=0 so it pauses encoding
+    pub.clear();
+    clock += 1000;
+    relay.message(sub, encodePacket({ t: "watch", streamId: 1, watch: false }));
+    expect(pub.decoded().some((p) => p.t === "telemetry" && p.viewerCount === 0)).toBe(true);
+  });
+
+  test("per-viewer temporal layer shedding drops T2/T1 for slow viewers while fast viewers keep full 60 FPS", () => {
+    let clock = 5000;
+    const relay = new ScreenRelay(() => clock);
+    const pub = new FakeSocket();
+    const fast = new FakeSocket();
+    const slow = new FakeSocket();
+
+    relay.open(pub, "ROOM1", "Host");
+    relay.open(fast, "ROOM1", "Fast");
+    relay.open(slow, "ROOM1", "Slow");
+
+    relay.message(
+      pub,
+      encodePacket({
+        t: "config",
+        config: {
+          streamId: 1,
+          codec: "vp09.00.41.08",
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          scalabilityMode: "L1T3",
+          mode: "motion",
+          owner: "Host",
+          audio: null,
+        },
+      }),
+    );
+    relay.message(fast, encodePacket({ t: "watch", streamId: 1, watch: true }));
+    relay.message(slow, encodePacket({ t: "watch", streamId: 1, watch: true }));
+    fast.clear();
+    slow.clear();
+    pub.clear();
+
+    const sendFrame = (seq: number, key: boolean, temporalLayer: 0 | 1 | 2) => {
+      relay.message(
+        pub,
+        encodePacket({
+          t: "video",
+          streamId: 1,
+          seq,
+          timestampMs: clock,
+          width: 1920,
+          height: 1080,
+          quality: 90,
+          key,
+          temporalLayer,
+          refinement: false,
+          sceneCut: key,
+          data: new Uint8Array([1, 2, 3, 4]),
+        }),
+      );
+    };
+
+    // Initial keyframe reaches both viewers
+    sendFrame(1, true, 0);
+    expect(fast.decoded().filter((p) => p.t === "video").length).toBe(1);
+    expect(slow.decoded().filter((p) => p.t === "video").length).toBe(1);
+    fast.clear();
+    slow.clear();
+
+    // Slow viewer hits mild backlog (> SHED_T2_BYTES): T2 dropped, T1 and T0 still delivered! No KEY_REQ!
+    slow.buffered = SHED_T2_BYTES + 1024;
+    sendFrame(2, false, 2);
+    sendFrame(3, false, 1);
+    sendFrame(4, false, 0);
+    expect(fast.decoded().filter((p) => p.t === "video").length).toBe(3); // Fast viewer keeps 60fps
+    expect(slow.decoded().filter((p) => p.t === "video").length).toBe(2); // Slow viewer gets T1 + T0 (30fps)
+    expect(pub.decoded().some((p) => p.t === "key_req")).toBe(false);
+
+    // Slow viewer hits moderate backlog (> SHED_T1_BYTES): both T2 and T1 dropped, T0 (15fps) still delivered!
+    fast.clear();
+    slow.clear();
+    slow.buffered = SHED_T1_BYTES + 1024;
+    sendFrame(5, false, 2);
+    sendFrame(6, false, 1);
+    sendFrame(7, false, 0);
+    expect(fast.decoded().filter((p) => p.t === "video").length).toBe(3);
+    expect(slow.decoded().filter((p) => p.t === "video").length).toBe(1);
+
+    // Slow viewer hits severe backlog (> SKIP_ALL_BYTES): enters recovery skip & requests keyframe
+    clock += 1000;
+    slow.clear();
+    pub.clear();
+    slow.buffered = SKIP_ALL_BYTES + 1024;
+    sendFrame(8, false, 0);
+    expect(slow.decoded().filter((p) => p.t === "video").length).toBe(0);
+    expect(pub.decoded().some((p) => p.t === "key_req")).toBe(true);
+  });
+
+  test("negotiates common viewer codecs across mixed OS clients and handles runtime codec fallback", () => {
+    const relay = new ScreenRelay(() => 1000);
+    const pub = new FakeSocket();
+    const winViewer = new FakeSocket();
+    const linuxViewer = new FakeSocket();
+
+    relay.open(pub, "MIXED", "Host");
+    relay.open(winViewer, "MIXED", "Win");
+    relay.open(linuxViewer, "MIXED", "Linux");
+
+    relay.message(
+      pub,
+      encodePacket({
+        t: "config",
+        config: {
+          streamId: 1,
+          codec: "avc1.64002A",
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          scalabilityMode: "L1T2",
+          mode: "motion",
+          owner: "Host",
+          audio: null,
+        },
+      }),
+    );
+
+    // Windows viewer supports H.264 + VP9 + VP8; Linux viewer supports only VP9 + VP8
+    relay.message(
+      winViewer,
+      encodePacket({ t: "hello", codecs: ["avc1.64002A", "vp09.00.41.08", "vp8"], audio: ["opus"], maxWidth: 1920, maxHeight: 1080, name: "Win" }),
+    );
+    relay.message(
+      linuxViewer,
+      encodePacket({ t: "hello", codecs: ["vp09.00.41.08", "vp8"], audio: ["opus"], maxWidth: 1920, maxHeight: 1080, name: "Linux" }),
+    );
+
+    relay.message(winViewer, encodePacket({ t: "watch", streamId: 1, watch: true }));
+    pub.clear();
+
+    // Linux viewer subscribes → publisher receives intersection ["vp09.00.41.08", "vp8"] (excludes H.264!)
+    relay.message(linuxViewer, encodePacket({ t: "watch", streamId: 1, watch: true }));
+    const caps = pub.decoded().find((p) => p.t === "codec_caps");
+    expect(caps).toEqual({ t: "codec_caps", streamId: 1, codecs: ["vp09.00.41.08", "vp8"] });
+
+    // If Linux viewer hits a runtime VP9 error and re-sends HELLO with only ["vp8"] → publisher notified immediately!
+    pub.clear();
+    relay.message(
+      linuxViewer,
+      encodePacket({ t: "hello", codecs: ["vp8"], audio: ["opus"], maxWidth: 1920, maxHeight: 1080, name: "Linux" }),
+    );
+    expect(pub.decoded().find((p) => p.t === "codec_caps")).toEqual({ t: "codec_caps", streamId: 1, codecs: ["vp8"] });
+  });
+});
