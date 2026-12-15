@@ -345,4 +345,157 @@ describe("ScreenRelay Bun WebSocket fan-out & temporal layer shedding", () => {
       .map((p) => (p.t === "video" ? p.streamId : -1));
     expect(receivedIds).toEqual([10, 11]);
   });
+
+  test("recovers from severe-backlog skipping deadlock when an earlier keyframe was dropped while still congested", () => {
+    let clock = 5000;
+    const relay = new ScreenRelay(() => clock);
+    const pub = new FakeSocket();
+    const sub = new FakeSocket();
+
+    relay.open(pub, "RECOVER", "Host");
+    relay.open(sub, "RECOVER", "Viewer");
+    relay.message(
+      pub,
+      encodePacket({
+        t: "config",
+        config: {
+          streamId: 1,
+          codec: "vp09.00.41.08",
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          scalabilityMode: "L1T2",
+          mode: "motion",
+          owner: "Host",
+          audio: null,
+        },
+      }),
+    );
+    relay.message(sub, encodePacket({ t: "watch", streamId: 1, watch: true }));
+
+    const sendFrame = (seq: number, key: boolean) => {
+      relay.message(
+        pub,
+        encodePacket({
+          t: "video",
+          streamId: 1,
+          seq,
+          timestampMs: clock,
+          width: 1920,
+          height: 1080,
+          quality: 90,
+          key,
+          temporalLayer: 0,
+          refinement: false,
+          sceneCut: key,
+          data: new Uint8Array([seq & 0xff]),
+        }),
+      );
+    };
+
+    // Initial keyframe succeeds
+    sendFrame(1, true);
+    sub.clear();
+    pub.clear();
+
+    // Severe congestion spikes -> enters skipping mode and sends 1st key_req
+    clock += 1000;
+    sub.buffered = SKIP_ALL_BYTES + 1024;
+    sendFrame(2, false);
+    expect(pub.decoded().filter((p) => p.t === "key_req").length).toBe(1);
+
+    // Publisher answers with a keyframe while viewer's socket is STILL congested -> keyframe dropped!
+    pub.clear();
+    clock += 200;
+    sendFrame(3, true);
+    expect(sub.decoded().filter((p) => p.t === "video").length).toBe(0);
+
+    // Viewer's socket drains back to 0! Subsequent delta frames arrive.
+    // Relay MUST re-issue key_req once cooldown elapses instead of deadlocking forever!
+    sub.buffered = 0;
+    clock += 1000;
+    sendFrame(4, false);
+    expect(pub.decoded().filter((p) => p.t === "key_req").length).toBe(1);
+
+    // Next keyframe clears skipping and restores video immediately!
+    sendFrame(5, true);
+    expect(sub.decoded().filter((p) => p.t === "video").length).toBe(1);
+  });
+
+  test("scales socket skip headroom for multi-screen viewers and keeps second screen alive when first stops", () => {
+    let clock = 5000;
+    const relay = new ScreenRelay(() => clock);
+    const pubA = new FakeSocket();
+    const pubB = new FakeSocket();
+    const viewer = new FakeSocket();
+
+    relay.open(pubA, "DUAL", "Alice");
+    relay.open(pubB, "DUAL", "Bob");
+    relay.open(viewer, "DUAL", "Charlie");
+
+    for (const [pub, sid, owner] of [
+      [pubA, 1, "Alice"],
+      [pubB, 2, "Bob"],
+    ] as const) {
+      relay.message(
+        pub,
+        encodePacket({
+          t: "config",
+          config: {
+            streamId: sid,
+            kind: "screen",
+            codec: "vp09.00.41.08",
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            scalabilityMode: "L1T2",
+            mode: "motion",
+            owner,
+            audio: null,
+          },
+        }),
+      );
+      relay.message(viewer, encodePacket({ t: "watch", streamId: sid, watch: true }));
+    }
+
+    const sendFrame = (pub: FakeSocket, sid: number, seq: number, key: boolean) => {
+      relay.message(
+        pub,
+        encodePacket({
+          t: "video",
+          streamId: sid,
+          seq,
+          timestampMs: clock,
+          width: 1920,
+          height: 1080,
+          quality: 90,
+          key,
+          temporalLayer: 0,
+          refinement: false,
+          sceneCut: key,
+          data: new Uint8Array([sid, seq]),
+        }),
+      );
+    };
+
+    // Initial keyframes for both screens
+    sendFrame(pubA, 1, 1, true);
+    sendFrame(pubB, 2, 1, true);
+    viewer.clear();
+
+    // Moderate dual-screen burst (just above single-stream SKIP_ALL_BYTES): must NOT trigger severe skip!
+    viewer.buffered = SKIP_ALL_BYTES + 64 * 1024;
+    sendFrame(pubA, 1, 2, false);
+    sendFrame(pubB, 2, 2, false);
+    expect(viewer.decoded().filter((p) => p.t === "video").length).toBe(2);
+
+    // Alice stops sharing screen 1 -> Bob's screen 2 continues streaming uninterrupted!
+    viewer.buffered = 0;
+    viewer.clear();
+    relay.message(pubA, encodePacket({ t: "bye", streamId: 1 }));
+    sendFrame(pubB, 2, 3, false);
+    const pkts = viewer.decoded();
+    expect(pkts.some((p) => p.t === "bye" && p.streamId === 1)).toBe(true);
+    expect(pkts.some((p) => p.t === "video" && p.streamId === 2 && p.seq === 3)).toBe(true);
+  });
 });

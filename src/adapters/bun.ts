@@ -54,6 +54,8 @@ export interface BunRelayHandler {
   /** Pass directly to `Bun.serve({ websocket: handler.websocket })`. */
   websocket: {
     maxPayloadLength: number;
+    idleTimeout: number;
+    sendPings: boolean;
     open(ws: BunServerWebSocketLike): void;
     message(ws: BunServerWebSocketLike, data: string | Uint8Array): void;
     close(ws: BunServerWebSocketLike): void;
@@ -91,6 +93,8 @@ export function createBunRelayHandler(options: BunRelayOptions = {}): BunRelayHa
     },
     websocket: {
       maxPayloadLength,
+      idleTimeout: 120,
+      sendPings: true,
       open(ws) {
         const meta = ws.data as RelayClientIdentity;
         relay.open(ws, meta.room, meta.name);

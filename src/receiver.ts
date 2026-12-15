@@ -46,7 +46,10 @@ export interface ReceiverOptions {
   autoWatchStreamId?: number | "first";
   onRoomState?: (streams: StreamSummary[], viewers: number) => void;
   onStats?: (stats: ReceiverStats) => void;
+  onConnectionChange?: (connected: boolean) => void;
   onError?: (err: Error) => void;
+  reconnect?: boolean;
+  reconnectBaseMs?: number;
 }
 
 export class HypeStreamReceiver {
@@ -62,16 +65,23 @@ export class HypeStreamReceiver {
   private audioCodecs: string[] = [];
   private failedCodecs = new Set<string>();
   private codecErrors = 0;
+  private hasDecodedWithCodec = false;
   private preferSoftware = false;
 
   private needKey = true;
   private lastSeq = -1;
   private lastKeyReqMs = 0;
+  private lastProgressMs = 0;
   private videoPacketsSinceOutput = 0;
   private keyFramesFedSinceOutput = 0;
 
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private hasConnectedOnce = false;
+  private lastSendMs = 0;
 
   private winDecoded = 0;
   private winBytes = 0;
@@ -99,26 +109,79 @@ export class HypeStreamReceiver {
     this.supportedCodecs = codecs;
     this.audioCodecs = audio;
 
-    await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.opts.wsUrl);
-      ws.binaryType = "arraybuffer";
-      this.ws = ws;
-
-      ws.onopen = () => {
-        this.sendHello();
-        resolve();
-      };
-      ws.onerror = () => reject(new Error("Failed to connect to the HypeStream WebSocket relay."));
-      ws.onmessage = (e: MessageEvent) => {
-        if (e.data instanceof ArrayBuffer) this.onPacket(new Uint8Array(e.data));
-      };
-      ws.onclose = () => {
-        if (!this.stopped) this.closeDecoders();
-      };
-    });
+    await this.openSocket(true);
+    if (this.stopped) return;
 
     this.statsTimer = setInterval(() => this.emitStats(), 1000);
     this.telemetryTimer = setInterval(() => this.sendTelemetry(), 500);
+    this.keepaliveTimer = setInterval(() => {
+      if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (performance.now() - this.lastSendMs >= 20_000) this.sendHello();
+    }, 10_000);
+  }
+
+  private openSocket(isInitial: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(this.opts.wsUrl);
+      ws.binaryType = "arraybuffer";
+      this.ws = ws;
+      let opened = false;
+
+      ws.onopen = () => {
+        if (this.stopped || this.ws !== ws) {
+          ws.close();
+          return;
+        }
+        opened = true;
+        this.hasConnectedOnce = true;
+        this.reconnectAttempt = 0;
+        this.opts.onConnectionChange?.(true);
+        this.sendHello();
+        if (this.activeStreamId !== null) {
+          this.needKey = true;
+          this.lastSeq = -1;
+          this.lastProgressMs = performance.now();
+          this.sendRaw(encodePacket({ t: "watch", streamId: this.activeStreamId, watch: true }));
+        }
+        resolve();
+      };
+      ws.onerror = () => {
+        if (isInitial && !opened) {
+          reject(new Error("Failed to connect to the HypeStream WebSocket relay."));
+        }
+      };
+      ws.onmessage = (e: MessageEvent) => {
+        if (this.ws !== ws) return;
+        if (e.data instanceof ArrayBuffer) this.onPacket(new Uint8Array(e.data));
+      };
+      ws.onclose = () => {
+        if (this.ws === ws) this.ws = null;
+        if (this.stopped) return;
+        this.closeDecoders();
+        if (opened || this.hasConnectedOnce) this.opts.onConnectionChange?.(false);
+        if (this.opts.reconnect !== false && (this.hasConnectedOnce || !isInitial)) {
+          this.scheduleReconnect();
+        }
+      };
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    const base = Math.max(20, this.opts.reconnectBaseMs ?? 600);
+    const delay = Math.min(5000, Math.round(base * Math.pow(1.6, Math.min(this.reconnectAttempt, 6))));
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      void this.openSocket(false).catch(() => this.scheduleReconnect());
+    }, delay);
+  }
+
+  private sendRaw(bytes: Uint8Array): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(bytes);
+    this.lastSendMs = performance.now();
   }
 
   watch(streamId: number): void {
@@ -133,14 +196,13 @@ export class HypeStreamReceiver {
     this.lastLagMs = 0;
     this.videoPacketsSinceOutput = 0;
     this.keyFramesFedSinceOutput = 0;
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(encodePacket({ t: "watch", streamId, watch: true }));
-    }
+    this.lastProgressMs = performance.now();
+    this.sendRaw(encodePacket({ t: "watch", streamId, watch: true }));
   }
 
   unwatch(): void {
-    if (this.activeStreamId !== null && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(encodePacket({ t: "watch", streamId: this.activeStreamId, watch: false }));
+    if (this.activeStreamId !== null) {
+      this.sendRaw(encodePacket({ t: "watch", streamId: this.activeStreamId, watch: false }));
     }
     this.activeStreamId = null;
     this.activeConfig = null;
@@ -161,14 +223,15 @@ export class HypeStreamReceiver {
     this.stopped = true;
     if (this.statsTimer) clearInterval(this.statsTimer);
     if (this.telemetryTimer) clearInterval(this.telemetryTimer);
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.unwatch();
     this.ws?.close();
   }
 
   private sendHello(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const codecs = this.supportedCodecs.filter((c) => !this.failedCodecs.has(c));
-    this.ws.send(
+    this.sendRaw(
       encodePacket({
         t: "hello",
         codecs,
@@ -274,29 +337,34 @@ export class HypeStreamReceiver {
     this.droppedFrames++;
     this.needKey = true;
     this.codecErrors++;
+    this.videoPacketsSinceOutput = 0;
+    this.keyFramesFedSinceOutput = 0;
     const cfg = this.activeConfig;
     if (!cfg) return;
 
-    // 1st failure: retry once with explicit software decoding (fixes sandboxed Linux VA-API crashes).
-    if (!this.preferSoftware && this.codecErrors === 1) {
+    // 1st failure: recreate a fresh software VideoDecoder (fixes sandboxed Linux VA-API crashes & silent stalls).
+    if (!this.preferSoftware) {
       this.preferSoftware = true;
-      this.configureDecoders(cfg);
+      this.configureDecoders(cfg, true);
       this.requestKey();
       return;
     }
 
-    // Repeated failure on this codec: blacklist it and ask relay/publisher to switch to a compatible codec.
-    if (this.codecErrors >= 2) {
-      this.closeVideoDecoder();
-      this.rejectCodecAndNegotiate(cfg.codec);
-      return;
+    // Only blacklist a codec if this browser never decoded a single frame with it.
+    if (this.codecErrors >= 2 && !this.hasDecodedWithCodec) {
+      const remaining = this.supportedCodecs.filter((c) => c !== cfg.codec && !this.failedCodecs.has(c));
+      if (remaining.length > 0) {
+        this.closeVideoDecoder();
+        this.rejectCodecAndNegotiate(cfg.codec);
+        return;
+      }
     }
 
-    this.configureDecoders(cfg);
+    this.configureDecoders(cfg, true);
     this.requestKey();
   }
 
-  private configureDecoders(cfg: StreamConfigPayload): void {
+  private configureDecoders(cfg: StreamConfigPayload, forceRecreate = false): void {
     if (this.failedCodecs.has(cfg.codec)) {
       this.rejectCodecAndNegotiate(cfg.codec);
       return;
@@ -304,13 +372,14 @@ export class HypeStreamReceiver {
     const codecChanged = this.activeConfig?.codec !== cfg.codec;
     if (codecChanged) {
       this.codecErrors = 0;
+      this.hasDecodedWithCodec = false;
       this.preferSoftware = false;
       this.videoPacketsSinceOutput = 0;
       this.keyFramesFedSinceOutput = 0;
     }
     this.activeConfig = cfg;
 
-    if (!this.decoder || this.decoder.state === "closed" || codecChanged) {
+    if (forceRecreate || !this.decoder || this.decoder.state === "closed" || codecChanged) {
       this.closeVideoDecoder();
       this.decoder = new VideoDecoder({
         output: (frame) => {
@@ -325,6 +394,8 @@ export class HypeStreamReceiver {
           this.lastLagMs = this.measureQueuingLagMs(Math.round(frame.timestamp / 1000) >>> 0);
           this.winDecoded++;
           this.codecErrors = 0;
+          this.hasDecodedWithCodec = true;
+          this.lastProgressMs = performance.now();
           this.videoPacketsSinceOutput = 0;
           this.keyFramesFedSinceOutput = 0;
           frame.close();
@@ -364,10 +435,10 @@ export class HypeStreamReceiver {
 
   private requestKey(): void {
     const now = performance.now();
-    if (now - this.lastKeyReqMs < 600) return;
+    if (this.lastKeyReqMs > 0 && now - this.lastKeyReqMs < 600) return;
     this.lastKeyReqMs = now;
-    if (this.activeStreamId !== null && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(encodePacket({ t: "key_req", streamId: this.activeStreamId }));
+    if (this.activeStreamId !== null) {
+      this.sendRaw(encodePacket({ t: "key_req", streamId: this.activeStreamId }));
     }
   }
 
@@ -393,15 +464,15 @@ export class HypeStreamReceiver {
   private sendTelemetry(): void {
     if (this.activeStreamId === null || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
-    // Self-healing watchdog: if video packets are arriving but nothing has decoded yet, recover!
+    // Self-healing watchdog: if video packets are arriving (or initial IDR never came) without decoded output, recover!
     if (this.videoPacketsSinceOutput >= 15) {
       if (this.needKey) {
-        // Missed initial keyframe: request a fresh IDR keyframe so we never stay stuck at 0 fps!
         this.requestKey();
-      } else if (this.keyFramesFedSinceOutput >= 2 && this.activeConfig) {
-        // Decoder silently dropped multiple keyframes without firing output: fall back to software / another codec!
+      } else if (this.keyFramesFedSinceOutput >= 1 && this.activeConfig) {
         this.handleDecoderFailure();
       }
+    } else if (this.needKey && this.activeConfig && performance.now() - this.lastProgressMs >= 1500) {
+      this.requestKey();
     }
 
     // Require 2 consecutive ticks (> 1 s) of elevated queuing delay before reporting network congestion,
@@ -419,7 +490,7 @@ export class HypeStreamReceiver {
             ? 1
             : 0;
     const kbps = Math.round((this.winBytes * 8) / 1000);
-    this.ws.send(
+    this.sendRaw(
       encodePacket({
         t: "telemetry",
         streamId: this.activeStreamId,

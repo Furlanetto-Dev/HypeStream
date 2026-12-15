@@ -56,6 +56,8 @@ interface ViewerState {
   watching: Set<number>;
   /** Per-stream severe-congestion skip flag (waiting for next IDR keyframe). */
   skipping: Map<number, boolean>;
+  /** Timestamp when skipping started or last re-requested a keyframe (prevents permanent skipping deadlock). */
+  skippingSince: Map<number, number>;
   /** Last telemetry reported by this viewer per stream. */
   lastCongestion: Map<number, 0 | 1 | 2 | 3>;
   lastLagMs: Map<number, number>;
@@ -128,6 +130,7 @@ export class ScreenRelay {
       codecs: [],
       watching: new Set(),
       skipping: new Map(),
+      skippingSince: new Map(),
       lastCongestion: new Map(),
       lastLagMs: new Map(),
       lastKbps: new Map(),
@@ -240,6 +243,7 @@ export class ScreenRelay {
             stream.subscribers.add(client);
             client.watching.add(pkt.streamId);
             client.skipping.set(pkt.streamId, true); // Wait cleanly for the requested IDR keyframe
+            client.skippingSince.set(pkt.streamId, this.now());
             // Send cached stream CONFIG immediately, then negotiate common codecs & trigger a debounced keyframe
             client.ws.send(stream.configRaw);
             this.sendCodecCapsToPublisher(stream);
@@ -250,6 +254,7 @@ export class ScreenRelay {
         } else if (stream.subscribers.delete(client)) {
           client.watching.delete(pkt.streamId);
           client.skipping.delete(pkt.streamId);
+          client.skippingSince.delete(pkt.streamId);
           client.lastCongestion.delete(pkt.streamId);
           client.lastLagMs.delete(pkt.streamId);
           client.lastKbps.delete(pkt.streamId);
@@ -263,6 +268,7 @@ export class ScreenRelay {
         const stream = room.streams.get(pkt.streamId);
         if (!stream || !stream.subscribers.has(client)) return;
         client.skipping.set(pkt.streamId, true);
+        client.skippingSince.set(pkt.streamId, this.now());
         this.requestKeyFrame(stream);
         break;
       }
@@ -320,22 +326,38 @@ export class ScreenRelay {
     const isKey = peekVideoKey(data);
     const layer = peekVideoTemporalLayer(data);
     const sid = stream.streamId;
+    const now = this.now();
 
     for (const sub of stream.subscribers) {
       const buffered = sub.ws.getBufferedAmount();
+      // Scale socket backpressure headroom modestly when multiple streams share a single WebSocket,
+      // keeping single-stream thresholds exact while preventing false severe-skip storms in multi-screen rooms.
+      const streamScale = sub.watching.size <= 1 ? 1 : 1 + 0.35 * Math.min(4, sub.watching.size - 1);
+      const shedT2 = Math.round(SHED_T2_BYTES * streamScale);
+      const shedT1 = Math.round(SHED_T1_BYTES * streamScale);
+      const skipAll = Math.round(SKIP_ALL_BYTES * streamScale);
       const skipping = sub.skipping.get(sid) === true;
 
       if (skipping) {
-        if (isKey && buffered <= SKIP_ALL_BYTES) {
+        if (isKey && buffered <= skipAll) {
           sub.skipping.set(sid, false);
+          sub.skippingSince.delete(sid);
         } else {
+          // If the socket has drained below skipAll but we are still waiting on an IDR keyframe
+          // (e.g. an earlier keyframe arrived while congested or was throttled), re-request so we never deadlock!
+          const since = sub.skippingSince.get(sid) ?? 0;
+          if (buffered <= skipAll && now - since >= 800) {
+            sub.skippingSince.set(sid, now);
+            this.requestKeyFrame(stream);
+          }
           continue;
         }
       }
 
       // Per-viewer Temporal Layer Shedding: keeps lower-bandwidth viewers smooth without breaking decoding!
-      if (buffered > SKIP_ALL_BYTES) {
+      if (buffered > skipAll) {
         sub.skipping.set(sid, true);
+        sub.skippingSince.set(sid, now);
         stream.droppedSevereFrames++;
         this.metrics.severeFramesDropped++;
         sub.lastCongestion.set(sid, 3);
@@ -343,13 +365,13 @@ export class ScreenRelay {
         this.sendTelemetryToPublisher(stream);
         continue;
       }
-      if (layer >= 2 && buffered > SHED_T2_BYTES) {
+      if (layer >= 2 && buffered > shedT2) {
         stream.droppedEnhancementFrames++;
         this.metrics.enhancementFramesShed++;
         sub.lastCongestion.set(sid, 1);
         continue;
       }
-      if (layer >= 1 && buffered > SHED_T1_BYTES) {
+      if (layer >= 1 && buffered > shedT1) {
         stream.droppedEnhancementFrames++;
         this.metrics.enhancementFramesShed++;
         sub.lastCongestion.set(sid, 2);
@@ -394,8 +416,15 @@ export class ScreenRelay {
 
     for (const sub of stream.subscribers) {
       const buf = sub.ws.getBufferedAmount();
+      const streamScale = sub.watching.size <= 1 ? 1 : 1 + 0.35 * Math.min(4, sub.watching.size - 1);
       const serverCongestion: 0 | 1 | 2 | 3 =
-        buf > SKIP_ALL_BYTES ? 3 : buf > SHED_T1_BYTES ? 2 : buf > SHED_T2_BYTES ? 1 : 0;
+        buf > SKIP_ALL_BYTES * streamScale
+          ? 3
+          : buf > SHED_T1_BYTES * streamScale
+            ? 2
+            : buf > SHED_T2_BYTES * streamScale
+              ? 1
+              : 0;
       const reported = sub.lastCongestion.get(sid) ?? 0;
       const c = Math.max(serverCongestion, reported) as 0 | 1 | 2 | 3;
       if (c > worstCongestion) worstCongestion = c;
@@ -426,6 +455,7 @@ export class ScreenRelay {
     for (const sub of stream.subscribers) {
       sub.watching.delete(stream.streamId);
       sub.skipping.delete(stream.streamId);
+      sub.skippingSince.delete(stream.streamId);
       sub.ws.send(bye);
     }
     this.broadcastRoomState(room);

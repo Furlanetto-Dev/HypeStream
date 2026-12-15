@@ -78,7 +78,13 @@ export class HypeStreamPublisher {
   private stopCapture: (() => void) | null = null;
   private audioConfig: StreamConfigPayload["audio"] = null;
   private switchingCodec = false;
+  private codecEpoch = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private hasConnectedOnce = false;
+  private lastSendMs = 0;
 
   private analyzeCanvas: OffscreenCanvas | HTMLCanvasElement;
   private analyzeCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
@@ -227,16 +233,9 @@ export class HypeStreamPublisher {
     });
     this.lastTargetBitrate = Math.round(maxBitrate * 0.6);
 
-    this.encoder = new VideoEncoder({
-      output: (chunk, metadata) => this.onEncodedChunk(chunk, metadata),
-      error: (err) => {
-        this.controller?.requestKeyFrame();
-        this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
-      },
-    });
-    this.configureEncoder(dims.width, dims.height, this.lastTargetBitrate);
+    this.createEncoder(dims.width, dims.height, this.lastTargetBitrate);
 
-    await this.openSocket();
+    await this.openSocket(true);
     if (this.stopped) return;
 
     // Optional Opus audio if source MediaStream carries an audio track
@@ -252,7 +251,7 @@ export class HypeStreamPublisher {
           timestampMs: nowStampMs(),
           data,
         });
-        this.ws.send(pkt);
+        this.sendRaw(pkt);
         this.winBytes += pkt.byteLength;
         this.totalBytes += pkt.byteLength;
       });
@@ -267,12 +266,28 @@ export class HypeStreamPublisher {
     this.startCaptureLoop();
 
     this.statsTimer = setInterval(() => this.emitStats(), 1000);
+    // Keep publisher WebSocket alive through reverse proxies (Dokploy/Traefik) even with 0 viewers.
+    this.keepaliveTimer = setInterval(() => {
+      if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (performance.now() - this.lastSendMs >= 20_000) {
+        this.sendRaw(
+          encodePacket({
+            t: "heartbeat",
+            streamId: this.streamId,
+            timestampMs: nowStampMs(),
+            state: STATE_CODES[this.lastState],
+          }),
+        );
+      }
+    }, 10_000);
   }
 
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
     if (this.statsTimer) clearInterval(this.statsTimer);
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.stopCapture?.();
     this.stopAudio?.();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -369,7 +384,7 @@ export class HypeStreamPublisher {
           timestampMs: nowStampMs(),
           state: STATE_CODES[decision.state],
         });
-        this.ws.send(hb);
+        this.sendRaw(hb);
         this.winBytes += hb.byteLength;
         this.totalBytes += hb.byteLength;
       }
@@ -470,7 +485,7 @@ export class HypeStreamPublisher {
       data: payload,
     });
 
-    this.ws.send(pkt);
+    this.sendRaw(pkt);
     this.winBytes += pkt.byteLength;
     this.totalBytes += pkt.byteLength;
     const now = performance.now();
@@ -501,6 +516,36 @@ export class HypeStreamPublisher {
     this.simQueueBytes = Math.max(0, this.simQueueBytes - drainedBytes);
   }
 
+  private sendRaw(bytes: Uint8Array): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(bytes);
+    this.lastSendMs = performance.now();
+  }
+
+  private createEncoder(width: number, height: number, bitrate: number): void {
+    const epoch = ++this.codecEpoch;
+    if (this.encoder && this.encoder.state !== "closed") {
+      try {
+        this.encoder.close();
+      } catch {
+        // Ignore already-closed encoder
+      }
+    }
+    this.pendingMeta.clear();
+    this.encoder = new VideoEncoder({
+      output: (chunk, metadata) => {
+        if (epoch !== this.codecEpoch) return;
+        this.onEncodedChunk(chunk, metadata);
+      },
+      error: (err) => {
+        if (epoch !== this.codecEpoch) return;
+        this.controller?.requestKeyFrame();
+        this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+      },
+    });
+    this.configureEncoder(width, height, bitrate);
+  }
+
   private configureEncoder(width: number, height: number, bitrate: number): void {
     if (!this.encoder || !this.selected) return;
     const cfg = buildEncoderConfig({
@@ -517,7 +562,7 @@ export class HypeStreamPublisher {
 
   private sendConfig(width: number, height: number, audio: StreamConfigPayload["audio"]): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.selected) return;
-    this.ws.send(
+    this.sendRaw(
       encodePacket({
         t: "config",
         config: {
@@ -537,21 +582,40 @@ export class HypeStreamPublisher {
     );
   }
 
-  private openSocket(): Promise<void> {
+  private openSocket(isInitial: boolean): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.opts.wsUrl);
       ws.binaryType = "arraybuffer";
       this.ws = ws;
+      let opened = false;
 
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error("Failed to connect to the HypeStream WebSocket relay."));
+      ws.onopen = () => {
+        if (this.stopped || this.ws !== ws) {
+          ws.close();
+          return;
+        }
+        opened = true;
+        const wasReconnect = this.hasConnectedOnce;
+        this.hasConnectedOnce = true;
+        this.reconnectAttempt = 0;
+        if (wasReconnect) {
+          this.sendConfig(this.lastDims.width, this.lastDims.height, this.audioConfig);
+          this.controller?.requestKeyFrame();
+        }
+        resolve();
+      };
+      ws.onerror = () => {
+        if (isInitial && !opened) {
+          reject(new Error("Failed to connect to the HypeStream WebSocket relay."));
+        }
+      };
       ws.onmessage = (e: MessageEvent) => {
-        if (!(e.data instanceof ArrayBuffer)) return;
+        if (this.ws !== ws || !(e.data instanceof ArrayBuffer)) return;
         const pkt = decodePacket(new Uint8Array(e.data));
         if (!pkt) return;
         if (pkt.t === "key_req" && pkt.streamId === this.streamId) {
           const now = performance.now();
-          if (now - this.lastKeyReqHandledMs >= 1200) {
+          if (this.lastKeyReqHandledMs === 0 || now - this.lastKeyReqHandledMs >= 450) {
             this.lastKeyReqHandledMs = now;
             this.controller?.requestKeyFrame();
           }
@@ -563,9 +627,24 @@ export class HypeStreamPublisher {
         }
       };
       ws.onclose = () => {
-        if (!this.stopped) this.stop();
+        if (this.ws === ws) this.ws = null;
+        if (this.stopped) return;
+        if (this.hasConnectedOnce || !isInitial) {
+          this.scheduleReconnect();
+        }
       };
     });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    const delay = Math.min(5000, Math.round(600 * Math.pow(1.6, Math.min(this.reconnectAttempt, 6))));
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      void this.openSocket(false).catch(() => this.scheduleReconnect());
+    }, delay);
   }
 
   /** Live-switches encoder codec when a viewer joins/falls back and cannot decode the current codec. */
@@ -599,7 +678,9 @@ export class HypeStreamPublisher {
       });
       if (!next || this.stopped || !this.encoder || this.encoder.state === "closed") return;
       this.selected = next;
-      this.configureEncoder(this.lastDims.width, this.lastDims.height, Math.max(500_000, this.lastTargetBitrate));
+      // Recreate VideoEncoder with a bumped codecEpoch so queued chunks from the previous codec
+      // are discarded instead of arriving at viewers AFTER sendConfig(newCodec) and crashing their decoders!
+      this.createEncoder(this.lastDims.width, this.lastDims.height, Math.max(500_000, this.lastTargetBitrate));
       this.sendConfig(this.lastDims.width, this.lastDims.height, this.audioConfig);
       this.controller?.requestKeyFrame();
     } finally {

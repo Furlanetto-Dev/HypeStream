@@ -40,24 +40,37 @@ export interface RoomClientOptions {
   onRoomState?: (streams: StreamSummary[], viewers: number, participants: RoomParticipant[]) => void;
   /** Fired once per second per watched stream with live FPS, resolution, bitrate, lag, and codec stats. */
   onStats?: (streamId: number, stats: ReceiverStats) => void;
+  /** Fired when the WebSocket relay connects, disconnects, or automatically reconnects. */
+  onConnectionChange?: (connected: boolean) => void;
   /** Fired on connection or unrecoverable decode errors. */
   onError?: (err: Error) => void;
+  /** Automatically reconnect and re-subscribe all watched streams after unexpected socket drops (default: `true`). */
+  reconnect?: boolean;
+  /** Base reconnect delay in ms for exponential backoff (default: `600`). */
+  reconnectBaseMs?: number;
 }
+
+type BackingCanvas = OffscreenCanvas | HTMLCanvasElement;
 
 interface StreamSub {
   streamId: number;
   canvas: HTMLCanvasElement | null;
   ctx: CanvasRenderingContext2D | null;
+  /** Lazy snapshot canvas used ONLY when `canvas` is temporarily null (initial watch or layout hot-swap). */
+  lastFrameCanvas: BackingCanvas | null;
+  lastFrameCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null;
   enableAudio: boolean;
   volume: number;
   decoder: VideoDecoder | null;
   speaker: OpusSpeaker | null;
   config: StreamConfigPayload | null;
   codecErrors: number;
+  hasDecodedWithCodec: boolean;
   preferSoftware: boolean;
   needKey: boolean;
   lastSeq: number;
   lastKeyReqMs: number;
+  lastProgressMs: number;
   videoPacketsSinceOutput: number;
   keyFramesFedSinceOutput: number;
   winDecoded: number;
@@ -75,6 +88,20 @@ interface StreamSub {
   lastStats: ReceiverStats | null;
 }
 
+function createBackingCanvas(w: number, h: number): BackingCanvas | null {
+  if (typeof OffscreenCanvas === "function") {
+    const c = new OffscreenCanvas(w, h);
+    return c;
+  }
+  if (typeof document !== "undefined") {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  }
+  return null;
+}
+
 export class HypeStreamRoomClient {
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -85,6 +112,11 @@ export class HypeStreamRoomClient {
 
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private hasConnectedOnce = false;
+  private lastSendMs = 0;
 
   constructor(private opts: RoomClientOptions) {}
 
@@ -94,32 +126,87 @@ export class HypeStreamRoomClient {
     this.supportedCodecs = codecs;
     this.audioCodecs = audio;
 
-    await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.opts.wsUrl);
-      ws.binaryType = "arraybuffer";
-      this.ws = ws;
-
-      ws.onopen = () => {
-        this.sendHello();
-        // Subscribe to any streams queued before open completed.
-        for (const sid of this.subs.keys()) {
-          ws.send(encodePacket({ t: "watch", streamId: sid, watch: true }));
-        }
-        resolve();
-      };
-      ws.onerror = () => reject(new Error("Failed to connect to the HypeStream WebSocket relay."));
-      ws.onmessage = (e: MessageEvent) => {
-        if (e.data instanceof ArrayBuffer) this.onPacket(new Uint8Array(e.data));
-      };
-      ws.onclose = () => {
-        if (!this.stopped) {
-          for (const sub of this.subs.values()) this.closeSubDecoders(sub);
-        }
-      };
-    });
+    await this.openSocket(true);
+    if (this.stopped) return;
 
     this.statsTimer = setInterval(() => this.emitAllStats(), 1000);
     this.telemetryTimer = setInterval(() => this.sendAllTelemetry(), 500);
+    // Keep WebSocket alive through reverse proxies (Dokploy/Traefik/Discord) even when 0 streams are watched.
+    this.keepaliveTimer = setInterval(() => {
+      if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (performance.now() - this.lastSendMs >= 20_000) {
+        this.sendHello();
+      }
+    }, 10_000);
+  }
+
+  private openSocket(isInitial: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(this.opts.wsUrl);
+      ws.binaryType = "arraybuffer";
+      this.ws = ws;
+      let opened = false;
+
+      ws.onopen = () => {
+        if (this.stopped || this.ws !== ws) {
+          ws.close();
+          return;
+        }
+        opened = true;
+        this.hasConnectedOnce = true;
+        this.reconnectAttempt = 0;
+        this.opts.onConnectionChange?.(true);
+        this.sendHello();
+        // Subscribe (or re-subscribe after reconnect) to every watched stream.
+        for (const sub of this.subs.values()) {
+          sub.needKey = true;
+          sub.lastSeq = -1;
+          sub.videoPacketsSinceOutput = 0;
+          sub.keyFramesFedSinceOutput = 0;
+          sub.lastProgressMs = performance.now();
+          this.sendRaw(encodePacket({ t: "watch", streamId: sub.streamId, watch: true }));
+        }
+        resolve();
+      };
+      ws.onerror = () => {
+        if (isInitial && !opened) {
+          reject(new Error("Failed to connect to the HypeStream WebSocket relay."));
+        }
+      };
+      ws.onmessage = (e: MessageEvent) => {
+        if (this.ws !== ws) return;
+        if (e.data instanceof ArrayBuffer) this.onPacket(new Uint8Array(e.data));
+      };
+      ws.onclose = () => {
+        if (this.ws === ws) this.ws = null;
+        if (this.stopped) return;
+        for (const sub of this.subs.values()) this.closeSubDecoders(sub);
+        if (opened || this.hasConnectedOnce) {
+          this.opts.onConnectionChange?.(false);
+        }
+        if (this.opts.reconnect !== false && (this.hasConnectedOnce || !isInitial)) {
+          this.scheduleReconnect();
+        }
+      };
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    const base = Math.max(20, this.opts.reconnectBaseMs ?? 600);
+    const delay = Math.min(5000, Math.round(base * Math.pow(1.6, Math.min(this.reconnectAttempt, 6))));
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      void this.openSocket(false).catch(() => this.scheduleReconnect());
+    }, delay);
+  }
+
+  private sendRaw(bytes: Uint8Array): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(bytes);
+    this.lastSendMs = performance.now();
   }
 
   /** Subscribe to a stream (screen or camera) and draw its decoded frames onto `canvas`. */
@@ -136,16 +223,20 @@ export class HypeStreamRoomClient {
       canvas,
       // Avoid `desynchronized: true`: renders black 2D canvas on Linux Wayland/Electron compositors.
       ctx: canvas ? canvas.getContext("2d", { alpha: false }) : null,
+      lastFrameCanvas: null,
+      lastFrameCtx: null,
       enableAudio: options?.audio ?? true,
       volume: options?.volume ?? 1,
       decoder: null,
       speaker: null,
       config: null,
       codecErrors: 0,
+      hasDecodedWithCodec: false,
       preferSoftware: false,
       needKey: true,
       lastSeq: -1,
       lastKeyReqMs: 0,
+      lastProgressMs: performance.now(),
       videoPacketsSinceOutput: 0,
       keyFramesFedSinceOutput: 0,
       winDecoded: 0,
@@ -164,9 +255,7 @@ export class HypeStreamRoomClient {
     };
 
     this.subs.set(streamId, sub);
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(encodePacket({ t: "watch", streamId, watch: true }));
-    }
+    this.sendRaw(encodePacket({ t: "watch", streamId, watch: true }));
   }
 
   /** Hot-swap the `<canvas>` target for an already-watched stream (e.g. moving grid <-> pinned strip). */
@@ -174,19 +263,62 @@ export class HypeStreamRoomClient {
     const sub = this.subs.get(streamId);
     if (!sub || sub.canvas === canvas) return;
     const prevCanvas = sub.canvas;
+    if (prevCanvas && prevCanvas.width > 0 && prevCanvas.height > 0) {
+      this.snapshotToBacking(sub, prevCanvas, prevCanvas.width, prevCanvas.height);
+    }
     sub.canvas = canvas;
     sub.ctx = canvas ? canvas.getContext("2d", { alpha: false }) : null;
-    // Copy the last rendered frame immediately so layout transitions (pin/unpin) never flash black!
-    if (canvas && sub.ctx && prevCanvas && prevCanvas.width > 0 && prevCanvas.height > 0) {
-      if (canvas.width !== prevCanvas.width || canvas.height !== prevCanvas.height) {
-        canvas.width = prevCanvas.width;
-        canvas.height = prevCanvas.height;
+    // Copy the last rendered frame immediately so layout transitions (pin/unpin) and static screens never show black!
+    const source =
+      prevCanvas && prevCanvas.width > 0 && prevCanvas.height > 0
+        ? prevCanvas
+        : sub.lastFrameCanvas && sub.lastFrameCanvas.width > 0 && sub.lastFrameCanvas.height > 0
+          ? sub.lastFrameCanvas
+          : null;
+    if (canvas && sub.ctx && source) {
+      if (canvas.width !== source.width || canvas.height !== source.height) {
+        canvas.width = source.width;
+        canvas.height = source.height;
       }
       try {
-        sub.ctx.drawImage(prevCanvas, 0, 0);
+        sub.ctx.drawImage(source, 0, 0, source.width, source.height);
       } catch {
-        // Ignore if previous canvas is detached
+        // Ignore if source canvas is detached
       }
+    }
+  }
+
+  /**
+   * Safely detach a specific `<canvas>` on component unmount.
+   * No-ops if a newer `<canvas>` has already attached for this streamId (prevents unmount/mount race blackouts)
+   * and snapshots the last painted frame so remounting on a static screen paints immediately.
+   */
+  detachCanvas(streamId: number, canvas: HTMLCanvasElement | null): void {
+    const sub = this.subs.get(streamId);
+    if (!sub || !canvas || sub.canvas !== canvas) return;
+    if (canvas.width > 0 && canvas.height > 0) {
+      this.snapshotToBacking(sub, canvas, canvas.width, canvas.height);
+    }
+    sub.canvas = null;
+    sub.ctx = null;
+  }
+
+  private snapshotToBacking(sub: StreamSub, source: CanvasImageSource, w: number, h: number): void {
+    if (w <= 0 || h <= 0) return;
+    if (!sub.lastFrameCanvas) {
+      sub.lastFrameCanvas = createBackingCanvas(w, h);
+      sub.lastFrameCtx = (sub.lastFrameCanvas?.getContext("2d", { alpha: false }) ??
+        null) as OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null;
+    }
+    if (!sub.lastFrameCanvas || !sub.lastFrameCtx) return;
+    if (sub.lastFrameCanvas.width !== w || sub.lastFrameCanvas.height !== h) {
+      sub.lastFrameCanvas.width = w;
+      sub.lastFrameCanvas.height = h;
+    }
+    try {
+      sub.lastFrameCtx.drawImage(source, 0, 0, w, h);
+    } catch {
+      // Ignore detached source
     }
   }
 
@@ -195,9 +327,7 @@ export class HypeStreamRoomClient {
     const sub = this.subs.get(streamId);
     if (!sub) return;
     this.subs.delete(streamId);
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(encodePacket({ t: "watch", streamId, watch: false }));
-    }
+    this.sendRaw(encodePacket({ t: "watch", streamId, watch: false }));
     this.closeSubDecoders(sub);
   }
 
@@ -229,14 +359,15 @@ export class HypeStreamRoomClient {
     this.stopped = true;
     if (this.statsTimer) clearInterval(this.statsTimer);
     if (this.telemetryTimer) clearInterval(this.telemetryTimer);
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     for (const sid of [...this.subs.keys()]) this.unwatch(sid);
     this.ws?.close();
   }
 
   private sendHello(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const codecs = this.supportedCodecs.filter((c) => !this.failedCodecs.has(c));
-    this.ws.send(
+    this.sendRaw(
       encodePacket({
         t: "hello",
         codecs,
@@ -335,27 +466,35 @@ export class HypeStreamRoomClient {
     sub.droppedFrames++;
     sub.needKey = true;
     sub.codecErrors++;
+    sub.videoPacketsSinceOutput = 0;
+    sub.keyFramesFedSinceOutput = 0;
     const cfg = sub.config;
     if (!cfg) return;
 
-    if (!sub.preferSoftware && sub.codecErrors === 1) {
+    // 1st failure: always recreate a fresh VideoDecoder with prefer-software (never reuse a stalled hardware instance).
+    if (!sub.preferSoftware) {
       sub.preferSoftware = true;
-      this.configureSubDecoders(sub, cfg);
+      this.configureSubDecoders(sub, cfg, true);
       this.requestKey(sub);
       return;
     }
 
-    if (sub.codecErrors >= 2) {
-      this.closeSubVideoDecoder(sub);
-      this.rejectCodecAndNegotiate(cfg.codec);
-      return;
+    // Only globally blacklist a codec if this browser NEVER decoded a single frame with it (genuine OS/GPU mismatch).
+    // Transient mid-stream corruption after frames already decoded simply recreates the decoder and requests an IDR keyframe!
+    if (sub.codecErrors >= 2 && !sub.hasDecodedWithCodec) {
+      const remaining = this.supportedCodecs.filter((c) => c !== cfg.codec && !this.failedCodecs.has(c));
+      if (remaining.length > 0) {
+        this.closeSubVideoDecoder(sub);
+        this.rejectCodecAndNegotiate(cfg.codec);
+        return;
+      }
     }
 
-    this.configureSubDecoders(sub, cfg);
+    this.configureSubDecoders(sub, cfg, true);
     this.requestKey(sub);
   }
 
-  private configureSubDecoders(sub: StreamSub, cfg: StreamConfigPayload): void {
+  private configureSubDecoders(sub: StreamSub, cfg: StreamConfigPayload, forceRecreate = false): void {
     if (this.failedCodecs.has(cfg.codec)) {
       this.rejectCodecAndNegotiate(cfg.codec);
       return;
@@ -363,13 +502,14 @@ export class HypeStreamRoomClient {
     const codecChanged = sub.config?.codec !== cfg.codec;
     if (codecChanged) {
       sub.codecErrors = 0;
+      sub.hasDecodedWithCodec = false;
       sub.preferSoftware = false;
       sub.videoPacketsSinceOutput = 0;
       sub.keyFramesFedSinceOutput = 0;
     }
     sub.config = cfg;
 
-    if (!sub.decoder || sub.decoder.state === "closed" || codecChanged) {
+    if (forceRecreate || !sub.decoder || sub.decoder.state === "closed" || codecChanged) {
       this.closeSubVideoDecoder(sub);
       sub.decoder = new VideoDecoder({
         output: (frame) => {
@@ -382,10 +522,15 @@ export class HypeStreamRoomClient {
               sub.canvas.height = h;
             }
             sub.ctx.drawImage(frame, 0, 0, w, h);
+          } else {
+            // Canvas not mounted yet (or mid layout swap): save frame so attachCanvas paints immediately!
+            this.snapshotToBacking(sub, frame, w, h);
           }
           sub.lastLagMs = this.measureQueuingLagMs(sub, Math.round(frame.timestamp / 1000) >>> 0);
           sub.winDecoded++;
           sub.codecErrors = 0;
+          sub.hasDecodedWithCodec = true;
+          sub.lastProgressMs = performance.now();
           sub.videoPacketsSinceOutput = 0;
           sub.keyFramesFedSinceOutput = 0;
           frame.close();
@@ -425,11 +570,9 @@ export class HypeStreamRoomClient {
 
   private requestKey(sub: StreamSub): void {
     const now = performance.now();
-    if (now - sub.lastKeyReqMs < 600) return;
+    if (sub.lastKeyReqMs > 0 && now - sub.lastKeyReqMs < 600) return;
     sub.lastKeyReqMs = now;
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(encodePacket({ t: "key_req", streamId: sub.streamId }));
-    }
+    this.sendRaw(encodePacket({ t: "key_req", streamId: sub.streamId }));
   }
 
   private measureQueuingLagMs(sub: StreamSub, senderStampMs: number): number {
@@ -447,13 +590,18 @@ export class HypeStreamRoomClient {
 
   private sendAllTelemetry(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
     for (const sub of this.subs.values()) {
       if (sub.videoPacketsSinceOutput >= 15) {
         if (sub.needKey) {
           this.requestKey(sub);
-        } else if (sub.keyFramesFedSinceOutput >= 2 && sub.config) {
+        } else if (sub.keyFramesFedSinceOutput >= 1 && sub.config) {
+          // Silent hardware decoder stall: recreate software decoder immediately instead of waiting 12-25s for a 2nd IDR!
           this.handleSubDecoderFailure(sub);
         }
+      } else if (sub.needKey && sub.config && now - sub.lastProgressMs >= 1500) {
+        // Missed initial keyframe or relay skipping stalled without delivering any video packets yet: re-request IDR!
+        this.requestKey(sub);
       }
 
       if (sub.lastLagMs > 220) sub.sustainedHighLagTicks++;
@@ -469,7 +617,7 @@ export class HypeStreamRoomClient {
               ? 1
               : 0;
       const kbps = Math.round((sub.winBytes * 8) / 1000);
-      this.ws.send(
+      this.sendRaw(
         encodePacket({
           t: "telemetry",
           streamId: sub.streamId,
