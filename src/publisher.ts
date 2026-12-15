@@ -241,7 +241,7 @@ export class HypeStreamPublisher {
     // Optional Opus audio if source MediaStream carries an audio track
     let audioCfg: StreamConfigPayload["audio"] = null;
     if (this.opts.source instanceof MediaStream && this.opts.source.getAudioTracks().length > 0) {
-      const stopAudio = await captureOpusAudio(this.opts.source, (data) => {
+      const captured = await captureOpusAudio(this.opts.source, (data) => {
         if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
         if (this.viewerCount <= 0 && !this.opts.alwaysEncode) return;
         const pkt = encodePacket({
@@ -255,9 +255,13 @@ export class HypeStreamPublisher {
         this.winBytes += pkt.byteLength;
         this.totalBytes += pkt.byteLength;
       });
-      if (stopAudio) {
-        this.stopAudio = stopAudio;
-        audioCfg = { codec: "opus", sampleRate: 48000, numberOfChannels: 2 };
+      if (captured) {
+        this.stopAudio = captured.stop;
+        audioCfg = {
+          codec: "opus",
+          sampleRate: captured.sampleRate,
+          numberOfChannels: captured.numberOfChannels,
+        };
       }
     }
     this.audioConfig = audioCfg;

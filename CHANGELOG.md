@@ -11,6 +11,10 @@ All notable changes to `@furlanetto/hypestream` are documented in this file.
   - Fixed `ScreenRelay.fanoutVideo` severe-backlog `skipping` deadlock: if an earlier recovery keyframe was dropped while the socket was still congested, the relay now re-requests an IDR keyframe once the socket drains.
   - Recreated `VideoEncoder` with a bumped `codecEpoch` during live `switchCodec()` so queued chunks from the previous codec never reach viewers after `PKT_CONFIG` and crash their decoders.
   - Fixed silent hardware decoder stalls (e.g. Linux Electron H.264) by recreating a fresh `prefer-software` `VideoDecoder` after 1 stalled keyframe, and prevented transient mid-stream errors from globally blacklisting a working codec across other streams in the room.
+- **Discord Activity CSP-safe Opus audio playback & capture:**
+  - Replaced `blob:` `AudioWorklet` playback with sample-accurate `AudioBufferSourceNode` scheduling so screen/game audio works cleanly inside strict Discord Activity iframe CSPs.
+  - Added `unlockAudio()` / `isAudioSuspended()` to `HypeStreamRoomClient` and `HypeStreamReceiver` to pre-unlock a shared `AudioContext` on user click before `PKT_CONFIG` arrives.
+  - Prefer Chromium's native zero-copy `MediaStreamTrackProcessor` for 96 kbps Opus audio capture (with a zero-`blob:` Web Audio fallback).
 - **Multi-screen canvas & backpressure fixes:**
   - Added `detachCanvas(streamId, canvas)` and an automatic last-frame backing snapshot in `HypeStreamRoomClient`, preventing stale unmount cleanup races and keeping static screens painted immediately across grid ↔ pinned ↔ strip transitions.
   - Scaled `ScreenRelay` per-socket buffer thresholds proportionally when a viewer watches multiple simultaneous streams over a single WebSocket.

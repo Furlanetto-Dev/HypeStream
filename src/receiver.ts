@@ -54,6 +54,7 @@ export interface ReceiverOptions {
 
 export class HypeStreamReceiver {
   private ws: WebSocket | null = null;
+  private audioCtx: AudioContext | null = null;
   private decoder: VideoDecoder | null = null;
   private speaker: OpusSpeaker | null = null;
   private ctx: CanvasRenderingContext2D;
@@ -214,8 +215,24 @@ export class HypeStreamReceiver {
     this.speaker?.setVolume(volume);
   }
 
-  async resumeAudio(): Promise<void> {
+  async unlockAudio(): Promise<boolean> {
+    if (typeof AudioContext !== "function") return false;
+    if (!this.audioCtx || this.audioCtx.state === "closed") {
+      try {
+        this.audioCtx = new AudioContext({ sampleRate: 48000 });
+      } catch {
+        return false;
+      }
+    }
+    if (this.audioCtx.state === "suspended") {
+      await this.audioCtx.resume().catch(() => {});
+    }
     await this.speaker?.resume();
+    return this.audioCtx.state === "running";
+  }
+
+  async resumeAudio(): Promise<void> {
+    await this.unlockAudio();
   }
 
   stop(): void {
@@ -227,6 +244,10 @@ export class HypeStreamReceiver {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.unwatch();
     this.ws?.close();
+    if (this.audioCtx && this.audioCtx.state !== "closed") {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
   }
 
   private sendHello(): void {
@@ -422,14 +443,20 @@ export class HypeStreamReceiver {
     }
 
     if (cfg.audio && !this.speaker) {
-      void createOpusSpeaker().then((s) => {
-        if (this.stopped) {
-          s?.close();
-        } else if (s) {
-          this.speaker = s;
-          s.setVolume(this.volume);
-        }
-      });
+      void createOpusSpeaker({
+        sampleRate: cfg.audio.sampleRate,
+        numberOfChannels: cfg.audio.numberOfChannels,
+        audioContext: this.audioCtx,
+      })
+        .then((s) => {
+          if (this.stopped) {
+            s?.close();
+          } else if (s) {
+            this.speaker = s;
+            s.setVolume(this.volume);
+          }
+        })
+        .catch(() => undefined);
     }
   }
 

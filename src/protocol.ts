@@ -68,8 +68,8 @@ export interface RoomParticipant {
 
 export interface StreamAudioConfig {
   codec: "opus";
-  sampleRate: 48000;
-  numberOfChannels: 2;
+  sampleRate: number;
+  numberOfChannels: number;
 }
 
 export interface StreamConfigPayload {

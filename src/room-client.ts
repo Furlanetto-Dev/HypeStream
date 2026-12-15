@@ -104,6 +104,7 @@ function createBackingCanvas(w: number, h: number): BackingCanvas | null {
 
 export class HypeStreamRoomClient {
   private ws: WebSocket | null = null;
+  private audioCtx: AudioContext | null = null;
   private stopped = false;
   private supportedCodecs: string[] = [];
   private audioCodecs: string[] = [];
@@ -346,7 +347,38 @@ export class HypeStreamRoomClient {
     sub.speaker?.setVolume(volume);
   }
 
+  /**
+   * Call synchronously inside a user click gesture (e.g. clicking "Watch" or the Audio button)
+   * to create and unlock the shared `AudioContext` BEFORE stream config arrives over WebSocket.
+   * Returns `true` when audio playback is unlocked and running.
+   */
+  async unlockAudio(): Promise<boolean> {
+    if (typeof AudioContext !== "function") return false;
+    if (!this.audioCtx || this.audioCtx.state === "closed") {
+      try {
+        this.audioCtx = new AudioContext({ sampleRate: 48000 });
+      } catch {
+        return false;
+      }
+    }
+    if (this.audioCtx.state === "suspended") {
+      await this.audioCtx.resume().catch(() => {});
+    }
+    await Promise.all([...this.subs.values()].map((sub) => sub.speaker?.resume()));
+    return this.audioCtx.state === "running";
+  }
+
+  /** True when audio playback is currently suspended by browser autoplay policy and needs a user click. */
+  isAudioSuspended(): boolean {
+    if (this.audioCtx && this.audioCtx.state !== "running") return true;
+    for (const sub of this.subs.values()) {
+      if (sub.speaker?.isSuspended()) return true;
+    }
+    return false;
+  }
+
   async resumeAudio(streamId?: number): Promise<void> {
+    await this.unlockAudio();
     if (streamId !== undefined) {
       await this.subs.get(streamId)?.speaker?.resume();
       return;
@@ -363,6 +395,10 @@ export class HypeStreamRoomClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     for (const sid of [...this.subs.keys()]) this.unwatch(sid);
     this.ws?.close();
+    if (this.audioCtx && this.audioCtx.state !== "closed") {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
   }
 
   private sendHello(): void {
@@ -557,14 +593,20 @@ export class HypeStreamRoomClient {
     }
 
     if (cfg.audio && sub.enableAudio && !sub.speaker) {
-      void createOpusSpeaker().then((s) => {
-        if (this.stopped || !this.subs.has(sub.streamId)) {
-          s?.close();
-        } else if (s) {
-          sub.speaker = s;
-          s.setVolume(sub.volume);
-        }
-      });
+      void createOpusSpeaker({
+        sampleRate: cfg.audio.sampleRate,
+        numberOfChannels: cfg.audio.numberOfChannels,
+        audioContext: this.audioCtx,
+      })
+        .then((s) => {
+          if (this.stopped || !this.subs.has(sub.streamId)) {
+            s?.close();
+          } else if (s) {
+            sub.speaker = s;
+            s.setVolume(sub.volume);
+          }
+        })
+        .catch(() => undefined);
     }
   }
 

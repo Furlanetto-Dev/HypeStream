@@ -139,6 +139,8 @@ const origGlobals = {
   VideoDecoder: (globalThis as { VideoDecoder?: unknown }).VideoDecoder,
   AudioDecoder: (globalThis as { AudioDecoder?: unknown }).AudioDecoder,
   EncodedVideoChunk: (globalThis as { EncodedVideoChunk?: unknown }).EncodedVideoChunk,
+  EncodedAudioChunk: (globalThis as { EncodedAudioChunk?: unknown }).EncodedAudioChunk,
+  AudioContext: (globalThis as { AudioContext?: unknown }).AudioContext,
   OffscreenCanvas: (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas,
 };
 
@@ -159,6 +161,8 @@ afterEach(() => {
   (globalThis as { VideoDecoder: unknown }).VideoDecoder = origGlobals.VideoDecoder;
   (globalThis as { AudioDecoder: unknown }).AudioDecoder = origGlobals.AudioDecoder;
   (globalThis as { EncodedVideoChunk: unknown }).EncodedVideoChunk = origGlobals.EncodedVideoChunk;
+  (globalThis as { EncodedAudioChunk: unknown }).EncodedAudioChunk = origGlobals.EncodedAudioChunk;
+  (globalThis as { AudioContext: unknown }).AudioContext = origGlobals.AudioContext;
   (globalThis as { OffscreenCanvas: unknown }).OffscreenCanvas = origGlobals.OffscreenCanvas;
 });
 
@@ -455,6 +459,125 @@ describe("HypeStreamRoomClient reliability & multi-screen recovery", () => {
       data: new Uint8Array([8]),
     });
     expect(c2.draws.length).toBe(2);
+
+    client.stop();
+  });
+
+  test("unlockAudio shares an unlocked AudioContext and schedules decoded Opus packets without AudioWorklet", async () => {
+    const startedBuffers: number[] = [];
+    let audioCtxCount = 0;
+
+    class FakeAudioContext {
+      state: "suspended" | "running" | "closed" = "suspended";
+      currentTime = 1.0;
+      destination = {};
+      constructor() {
+        audioCtxCount++;
+      }
+      async resume() {
+        this.state = "running";
+      }
+      async close() {
+        this.state = "closed";
+      }
+      createGain() {
+        return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} };
+      }
+      createBuffer(ch: number, frames: number, rate: number) {
+        const channels = Array.from({ length: ch }, () => new Float32Array(frames));
+        return {
+          duration: frames / rate,
+          getChannelData: (i: number) => channels[i]!,
+        };
+      }
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          connect: () => {},
+          start: (when: number) => startedBuffers.push(when),
+        };
+      }
+    }
+
+    class FakeAudioDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      private output: (data: {
+        numberOfFrames: number;
+        numberOfChannels: number;
+        sampleRate: number;
+        copyTo: (dest: Float32Array) => void;
+        close: () => void;
+      }) => void;
+      constructor(init: { output: FakeAudioDecoder["output"] }) {
+        this.output = init.output;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode() {
+        this.output({
+          numberOfFrames: 960,
+          numberOfChannels: 2,
+          sampleRate: 48000,
+          copyTo: (dest) => dest.fill(0.25),
+          close: () => {},
+        });
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+
+    (globalThis as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+    (globalThis as { AudioDecoder: unknown }).AudioDecoder = FakeAudioDecoder;
+    (globalThis as { EncodedAudioChunk: unknown }).EncodedAudioChunk = class {
+      constructor(public init: unknown) {}
+    };
+
+    const client = new HypeStreamRoomClient({
+      wsUrl: "ws://localhost:3001/api/screen/ws?room=AUDIO&name=Viewer",
+      name: "Viewer",
+    });
+    await client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+
+    // User clicks "Ver transmissão" -> unlockAudio() runs BEFORE config arrives!
+    expect(await client.unlockAudio()).toBe(true);
+    expect(client.isAudioSuspended()).toBe(false);
+    client.watch(9, new FakeCanvas() as unknown as HTMLCanvasElement, { audio: true, volume: 1.5 });
+
+    ws.receive({
+      t: "config",
+      config: {
+        streamId: 9,
+        kind: "screen",
+        codec: "vp09.00.41.08",
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        scalabilityMode: "L1T2",
+        mode: "motion",
+        owner: "Host",
+        audio: { codec: "opus", sampleRate: 48000, numberOfChannels: 2 },
+      },
+    });
+    // Wait a microtask for async createOpusSpeaker() to resolve
+    await new Promise((r) => setTimeout(r, 10));
+
+    ws.receive({
+      t: "audio",
+      streamId: 9,
+      seq: 1,
+      timestampMs: 1000,
+      data: new Uint8Array([10, 20, 30]),
+    });
+
+    // Must reuse the ONE shared unlocked AudioContext (no second suspended context) and schedule audio immediately!
+    expect(audioCtxCount).toBe(1);
+    expect(startedBuffers.length).toBe(1);
 
     client.stop();
   });

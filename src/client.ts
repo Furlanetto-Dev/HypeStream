@@ -28,7 +28,13 @@ import { HypeStreamPublisher, type PublisherOptions } from "@/publisher";
 import { HypeStreamReceiver, type ReceiverOptions, type ReceiverStats } from "@/receiver";
 
 export { ANALYZE_HEIGHT, ANALYZE_TILE_SIZE, ANALYZE_WIDTH, WasmFrameAnalyzer, type FrameAnalysis } from "@/analyzer.wasm";
-export { captureOpusAudio, createOpusSpeaker, type OpusSpeaker } from "@/audio";
+export {
+  captureOpusAudio,
+  createOpusSpeaker,
+  type CapturedOpusAudio,
+  type OpusSpeaker,
+  type OpusSpeakerOptions,
+} from "@/audio";
 export {
   buildEncoderConfig,
   hasWebCodecs,
