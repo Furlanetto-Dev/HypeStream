@@ -2,6 +2,16 @@
 
 All notable changes to `@furlanetto/hypestream` are documented in this file.
 
+## [0.2.4] - 2026-12-15
+
+### Fixed
+
+- **Zero slow-motion catch-up / desync after brief stalls (live-edge stale packet dropping):**
+  - `HypeStreamRoomClient` and `HypeStreamReceiver` now drop non-reference enhancement frames (`temporalLayer > 0`) under mild decode backlog (`decodeQueueSize >= 2` or `ageMs > 180 ms`), reset the `VideoDecoder` queue immediately when a fresh keyframe arrives while backed up, and flush stale TCP bursts (`decodeQueueSize >= 6` or sustained `ageMs > 450 ms`) to snap straight to the next live IDR keyframe instead of playing old frames.
+  - Dropped stale audio packets (`ageMs > 300 ms` or while waiting for IDR catch-up) so audio stays locked to live video.
+  - Tightened `ScreenRelay` and `AdaptiveController` send-buffer limits (`SKIP_ALL_BYTES` 768 KB → 280 KB, `UPLINK_DROP_BYTES` 520 KB → 260 KB) and added pre-send enhancement dropping in `HypeStreamPublisher` so neither server nor publisher buffers multiple seconds of old video in TCP.
+- **Isolated window/tab audio by default in `shareScreen()`:** Defaults to `windowAudio: "window"`, `systemAudio: "exclude"`, and `restrictOwnAudio: true` to prevent leaking voice apps like Discord into screen shares.
+
 ## [0.2.3] - 2026-12-15
 
 ### Fixed

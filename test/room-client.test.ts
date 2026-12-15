@@ -91,6 +91,7 @@ class FakeVideoDecoder {
 
   state: "unconfigured" | "configured" | "closed" = "unconfigured";
   decodeQueueSize = 0;
+  resetCount = 0;
   configs: Array<{ codec: string; hardwareAcceleration?: string }> = [];
   decodedChunks: FakeEncodedVideoChunk[] = [];
   private output: (frame: { displayWidth: number; displayHeight: number; codedWidth: number; codedHeight: number; timestamp: number; close: () => void }) => void;
@@ -108,6 +109,12 @@ class FakeVideoDecoder {
   configure(cfg: { codec: string; codedWidth?: number; codedHeight?: number; hardwareAcceleration?: string }): void {
     this.state = "configured";
     this.configs.push({ codec: cfg.codec, hardwareAcceleration: cfg.hardwareAcceleration });
+  }
+
+  reset(): void {
+    this.resetCount++;
+    this.decodeQueueSize = 0;
+    this.state = "unconfigured";
   }
 
   decode(chunk: FakeEncodedVideoChunk): void {
@@ -578,6 +585,115 @@ describe("HypeStreamRoomClient reliability & multi-screen recovery", () => {
     // Must reuse the ONE shared unlocked AudioContext (no second suspended context) and schedule audio immediately!
     expect(audioCtxCount).toBe(1);
     expect(startedBuffers.length).toBe(1);
+
+    client.stop();
+  });
+
+  test("discards stale burst packets and resets decoder to snap straight to live edge instead of playing old frames", async () => {
+    const client = new HypeStreamRoomClient({
+      wsUrl: "ws://localhost:3001/api/screen/ws?room=LIVE&name=Viewer",
+      name: "Viewer",
+    });
+    await client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+
+    const canvas = new FakeCanvas();
+    client.watch(3, canvas as unknown as HTMLCanvasElement);
+    ws.receive({
+      t: "config",
+      config: {
+        streamId: 3,
+        kind: "screen",
+        codec: "vp09.00.41.08",
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        scalabilityMode: "L1T2",
+        mode: "motion",
+        owner: "Host",
+        audio: null,
+      },
+    });
+
+    const baseStamp = Date.now() >>> 0;
+    // Live keyframe establishes clock baseline
+    ws.receive({
+      t: "video",
+      streamId: 3,
+      seq: 1,
+      timestampMs: baseStamp,
+      width: 1920,
+      height: 1080,
+      quality: 95,
+      key: true,
+      temporalLayer: 0,
+      refinement: false,
+      sceneCut: true,
+      data: new Uint8Array([1]),
+    });
+    expect(canvas.draws.length).toBe(1);
+
+    const dec = FakeVideoDecoder.instances[0]!;
+    // Simulate a brief stall: enhancement frame arrives while decodeQueueSize >= 2 -> must be dropped immediately!
+    dec.decodeQueueSize = 2;
+    const chunksBefore = dec.decodedChunks.length;
+    ws.receive({
+      t: "video",
+      streamId: 3,
+      seq: 2,
+      timestampMs: (baseStamp + 16) >>> 0,
+      width: 1920,
+      height: 1080,
+      quality: 95,
+      key: false,
+      temporalLayer: 1,
+      refinement: false,
+      sceneCut: false,
+      data: new Uint8Array([2]),
+    });
+    expect(dec.decodedChunks.length).toBe(chunksBefore);
+
+    // Severe burst arrives (decodeQueueSize >= 6): decoder MUST reset, request fresh IDR keyframe,
+    // and discard all remaining old delta frames instead of playing them in slow-motion desync!
+    ws.sent = [];
+    dec.decodeQueueSize = 7;
+    for (let i = 0; i < 10; i++) {
+      ws.receive({
+        t: "video",
+        streamId: 3,
+        seq: 10 + i,
+        timestampMs: (baseStamp - 900 + i * 16) >>> 0,
+        width: 1920,
+        height: 1080,
+        quality: 95,
+        key: false,
+        temporalLayer: 0,
+        refinement: false,
+        sceneCut: false,
+        data: new Uint8Array([10 + i]),
+      });
+    }
+    expect(dec.resetCount).toBeGreaterThanOrEqual(1);
+    expect(ws.decodedSent().some((p) => p.t === "key_req" && p.streamId === 3)).toBe(true);
+    // Old deltas after the reset MUST NOT have been fed to decode()!
+    expect(dec.decodedChunks.length).toBe(chunksBefore);
+
+    // Fresh live keyframe arrives -> immediately snaps back to live and paints!
+    ws.receive({
+      t: "video",
+      streamId: 3,
+      seq: 50,
+      timestampMs: Date.now() >>> 0,
+      width: 1920,
+      height: 1080,
+      quality: 95,
+      key: true,
+      temporalLayer: 0,
+      refinement: false,
+      sceneCut: false,
+      data: new Uint8Array([99]),
+    });
+    expect(canvas.draws.length).toBe(2);
 
     client.stop();
   });

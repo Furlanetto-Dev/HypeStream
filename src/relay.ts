@@ -43,9 +43,9 @@ export interface RelaySocket {
 }
 
 export const MAX_RELAY_PACKET = 2 * 1024 * 1024; // 2 MB hard safety ceiling
-export const SHED_T2_BYTES = 128 * 1024; // Drop T2 (60 → 30 fps) without breaking refs
-export const SHED_T1_BYTES = 384 * 1024; // Drop T1+T2 (30 → 15 fps) without breaking refs
-export const SKIP_ALL_BYTES = 768 * 1024; // Severe backlog: wait for next IDR keyframe
+export const SHED_T2_BYTES = 64 * 1024; // Drop T2 (60 → 30 fps) at ~250 ms backlog without breaking refs
+export const SHED_T1_BYTES = 160 * 1024; // Drop T1+T2 (30 → 15 fps) at ~600 ms backlog without breaking refs
+export const SKIP_ALL_BYTES = 280 * 1024; // Severe backlog (~1 s): discard old deltas and snap to next IDR keyframe!
 const KEY_REQ_COOLDOWN_MS = 450;
 
 interface ViewerState {

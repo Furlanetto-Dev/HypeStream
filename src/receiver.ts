@@ -70,7 +70,6 @@ export class HypeStreamReceiver {
   private preferSoftware = false;
 
   private needKey = true;
-  private lastSeq = -1;
   private lastKeyReqMs = 0;
   private lastProgressMs = 0;
   private videoPacketsSinceOutput = 0;
@@ -90,6 +89,7 @@ export class HypeStreamReceiver {
   private droppedFrames = 0;
   private refinementFrames = 0;
   private lastLagMs = 0;
+  private staleDeltaStreak = 0;
   /** Baseline (viewerClock - senderClock + minPropagation) calibrated per stream so NTP skew never triggers false congestion! */
   private minClockOffsetMs: number | null = null;
   private lastOffsetRelaxMs = 0;
@@ -140,7 +140,6 @@ export class HypeStreamReceiver {
         this.sendHello();
         if (this.activeStreamId !== null) {
           this.needKey = true;
-          this.lastSeq = -1;
           this.lastProgressMs = performance.now();
           this.sendRaw(encodePacket({ t: "watch", streamId: this.activeStreamId, watch: true }));
         }
@@ -191,7 +190,6 @@ export class HypeStreamReceiver {
     }
     this.activeStreamId = streamId;
     this.needKey = true;
-    this.lastSeq = -1;
     this.minClockOffsetMs = null;
     this.sustainedHighLagTicks = 0;
     this.lastLagMs = 0;
@@ -298,12 +296,39 @@ export class HypeStreamReceiver {
         } else {
           this.lastState = pkt.temporalLayer > 0 ? "high_motion" : "low_motion";
         }
+        const ageMs = this.measureQueuingLagMs(pkt.timestampMs);
+        this.lastLagMs = ageMs;
         if (!this.decoder || this.decoder.state !== "configured") return;
-        if (this.needKey && !pkt.key) return;
-        if (this.lastSeq >= 0 && ((this.lastSeq + 1) & 0xffff) !== pkt.seq) {
-          // Gap may be harmless temporal-layer shedding; only count as dropped if decoder errors.
+        if (this.needKey && !pkt.key) {
+          this.droppedFrames++;
+          return;
         }
-        this.lastSeq = pkt.seq;
+        const qSize = this.decoder.decodeQueueSize;
+        if (pkt.key) {
+          if (qSize >= 2 && this.activeConfig) {
+            this.resetDecoderOnly();
+            if (!this.decoder || this.decoder.state !== "configured") return;
+          }
+          this.staleDeltaStreak = 0;
+        } else {
+          if (pkt.temporalLayer > 0 && (qSize >= 2 || ageMs > 180)) {
+            this.droppedFrames++;
+            return;
+          }
+          if (qSize >= 6) {
+            this.resetToLiveEdge();
+            return;
+          }
+          if (ageMs > 450) {
+            this.staleDeltaStreak++;
+            if (this.staleDeltaStreak >= 6) {
+              this.resetToLiveEdge();
+              return;
+            }
+          } else if (ageMs <= 300 && qSize <= 2) {
+            this.staleDeltaStreak = 0;
+          }
+        }
         this.needKey = false;
         if (pkt.key) this.keyFramesFedSinceOutput++;
         try {
@@ -323,6 +348,8 @@ export class HypeStreamReceiver {
         if (pkt.streamId !== this.activeStreamId) return;
         this.winBytes += raw.byteLength;
         this.totalBytes += raw.byteLength;
+        const audioAgeMs = this.measureQueuingLagMs(pkt.timestampMs);
+        if (audioAgeMs > 300) return;
         this.speaker?.decode(pkt.data, pkt.timestampMs);
         break;
       }
@@ -458,6 +485,30 @@ export class HypeStreamReceiver {
         })
         .catch(() => undefined);
     }
+  }
+
+  private resetDecoderOnly(): void {
+    if (!this.decoder || this.decoder.state === "closed" || !this.activeConfig) return;
+    try {
+      this.decoder.reset();
+      this.decoder.configure({
+        codec: this.activeConfig.codec,
+        codedWidth: this.activeConfig.width,
+        codedHeight: this.activeConfig.height,
+        optimizeForLatency: true,
+        hardwareAcceleration: this.preferSoftware ? "prefer-software" : "no-preference",
+      });
+    } catch {
+      this.configureDecoders(this.activeConfig, true);
+    }
+  }
+
+  private resetToLiveEdge(): void {
+    this.droppedFrames++;
+    this.needKey = true;
+    this.staleDeltaStreak = 0;
+    this.resetDecoderOnly();
+    this.requestKey();
   }
 
   private requestKey(): void {

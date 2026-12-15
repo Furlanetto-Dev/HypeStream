@@ -68,8 +68,8 @@ const RESOLUTION_LADDER = [1.0, 0.85, 0.75, 0.667] as const;
 /** Even dimension helper (required by H.264/VP9 4:2:0 encoders). */
 const even = (n: number) => Math.max(160, Math.round(n / 2) * 2);
 
-const UPLINK_WARN_BYTES = 220 * 1024;
-const UPLINK_DROP_BYTES = 520 * 1024;
+const UPLINK_WARN_BYTES = 160 * 1024;
+const UPLINK_DROP_BYTES = 340 * 1024;
 const REFINEMENT_QUIET_MS = 180;
 const HEARTBEAT_INTERVAL_MS = 1000;
 const RECONFIG_COOLDOWN_MS = 1500;

@@ -79,6 +79,7 @@ interface StreamSub {
   droppedFrames: number;
   refinementFrames: number;
   lastLagMs: number;
+  staleDeltaStreak: number;
   minClockOffsetMs: number | null;
   lastOffsetRelaxMs: number;
   sustainedHighLagTicks: number;
@@ -246,6 +247,7 @@ export class HypeStreamRoomClient {
       droppedFrames: 0,
       refinementFrames: 0,
       lastLagMs: 0,
+      staleDeltaStreak: 0,
       minClockOffsetMs: null,
       lastOffsetRelaxMs: 0,
       sustainedHighLagTicks: 0,
@@ -444,8 +446,43 @@ export class HypeStreamRoomClient {
         } else {
           sub.lastState = pkt.temporalLayer > 0 ? "high_motion" : "low_motion";
         }
+        const ageMs = this.measureQueuingLagMs(sub, pkt.timestampMs);
+        sub.lastLagMs = ageMs;
         if (!sub.decoder || sub.decoder.state !== "configured") return;
-        if (sub.needKey && !pkt.key) return;
+        if (sub.needKey && !pkt.key) {
+          sub.droppedFrames++;
+          return;
+        }
+        const qSize = sub.decoder.decodeQueueSize;
+        if (pkt.key) {
+          // If a fresh IDR keyframe arrives while older frames are still backed up in the decoder,
+          // reset the decoder queue immediately so we snap straight to the newest frame!
+          if (qSize >= 2 && sub.config) {
+            this.resetSubDecoderOnly(sub);
+            if (!sub.decoder || sub.decoder.state !== "configured") return;
+          }
+          sub.staleDeltaStreak = 0;
+        } else {
+          // Tier 1: drop non-reference temporal enhancement frames under mild queue/lag (zero ref breakage).
+          if (pkt.temporalLayer > 0 && (qSize >= 2 || ageMs > 180)) {
+            sub.droppedFrames++;
+            return;
+          }
+          // Tier 2: severe queue or sustained stale TCP burst -> flush old backlog and snap to next live IDR!
+          if (qSize >= 6) {
+            this.resetSubToLiveEdge(sub);
+            return;
+          }
+          if (ageMs > 450) {
+            sub.staleDeltaStreak++;
+            if (sub.staleDeltaStreak >= 6) {
+              this.resetSubToLiveEdge(sub);
+              return;
+            }
+          } else if (ageMs <= 300 && qSize <= 2) {
+            sub.staleDeltaStreak = 0;
+          }
+        }
         sub.lastSeq = pkt.seq;
         sub.needKey = false;
         if (pkt.key) sub.keyFramesFedSinceOutput++;
@@ -467,6 +504,8 @@ export class HypeStreamRoomClient {
         if (!sub) return;
         sub.winBytes += raw.byteLength;
         sub.totalBytes += raw.byteLength;
+        const audioAgeMs = this.measureQueuingLagMs(sub, pkt.timestampMs);
+        if (audioAgeMs > 300) return;
         sub.speaker?.decode(pkt.data, pkt.timestampMs);
         break;
       }
@@ -608,6 +647,32 @@ export class HypeStreamRoomClient {
         })
         .catch(() => undefined);
     }
+  }
+
+  /** Flushes queued stale frames inside the existing VideoDecoder and reconfigures it in < 1 ms. */
+  private resetSubDecoderOnly(sub: StreamSub): void {
+    if (!sub.decoder || sub.decoder.state === "closed" || !sub.config) return;
+    try {
+      sub.decoder.reset();
+      sub.decoder.configure({
+        codec: sub.config.codec,
+        codedWidth: sub.config.width,
+        codedHeight: sub.config.height,
+        optimizeForLatency: true,
+        hardwareAcceleration: sub.preferSoftware ? "prefer-software" : "no-preference",
+      });
+    } catch {
+      this.configureSubDecoders(sub, sub.config, true);
+    }
+  }
+
+  /** Drops the stale decode backlog, enters keyframe wait, and requests a fresh live IDR frame. */
+  private resetSubToLiveEdge(sub: StreamSub): void {
+    sub.droppedFrames++;
+    sub.needKey = true;
+    sub.staleDeltaStreak = 0;
+    this.resetSubDecoderOnly(sub);
+    this.requestKey(sub);
   }
 
   private requestKey(sub: StreamSub): void {

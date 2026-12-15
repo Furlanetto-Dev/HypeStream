@@ -471,6 +471,12 @@ export class HypeStreamPublisher {
       typeof svcLayer === "number" ? Math.min(2, Math.max(0, svcLayer)) : (meta?.temporalLayer ?? 0)
     ) as 0 | 1 | 2;
 
+    // Drop non-reference enhancement frames before they enter a congested outgoing TCP buffer.
+    if (chunk.type !== "key" && temporalLayer > 0 && this.ws.bufferedAmount > 260 * 1024) {
+      this.winDropped++;
+      return;
+    }
+
     const payload = new Uint8Array(chunk.byteLength);
     chunk.copyTo(payload);
 
