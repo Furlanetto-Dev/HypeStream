@@ -8,7 +8,7 @@
  * over WebSocket (`/api/screen/ws`) with zero WebRTC.
  */
 
-import { ANALYZE_HEIGHT, ANALYZE_WIDTH, WasmFrameAnalyzer } from "@/analyzer.wasm";
+import { ANALYZE_HEIGHT, ANALYZE_WIDTH, WasmFrameAnalyzer, type FrameAnalysis } from "@/analyzer.wasm";
 import { captureOpusAudio } from "@/audio";
 import { buildEncoderConfig, selectEncoderCodec, type SelectedCodec } from "@/codecs";
 import { AdaptiveController, type ScreenShareMode } from "@/controller";
@@ -95,6 +95,16 @@ export class HypeStreamPublisher {
   private mode: ScreenShareMode;
   private kind: StreamKind;
   private targetFps: number;
+  /** Adaptive capture FPS pacer that backs off smoothly under heavy game CPU/GPU load instead of stalling at 1 FPS. */
+  private effectiveCaptureFps: number;
+  private overloadedSeconds = 0;
+  private clearSeconds = 0;
+  private viewerCodecs: string[] | null = null;
+  /** Adaptive GPU->CPU readback throttling state (prevents getImageData stalls when host GPU is at 99% in a game). */
+  private lastAnalysis: FrameAnalysis | null = null;
+  private framesSinceAnalyze = 0;
+  private consecutiveHighMotion = 0;
+  private emaReadbackMs = 0;
   /** Monotonic microsecond clock fed to VideoEncoder so libvpx never inflates frame budgets after static skips. */
   private encoderTimeUs = 0;
   private lastCaptureAcceptMs = 0;
@@ -147,6 +157,7 @@ export class HypeStreamPublisher {
     this.kind = opts.kind ?? "screen";
     this.mode = opts.mode ?? "motion";
     this.targetFps = opts.targetFps ?? (this.kind === "camera" ? 30 : 60);
+    this.effectiveCaptureFps = this.targetFps;
     this.simulatedCapBps = opts.simulatedCapBps;
     if (opts.alwaysEncode) this.viewerCount = 1;
 
@@ -286,18 +297,51 @@ export class HypeStreamPublisher {
     const h = Math.max(90, Math.round(height / 2) * 2);
     this.controller.setSourceSize(w, h);
 
-    // 1. GPU-downsample to 160×90 & run WebAssembly frame analyzer (~50-90 µs!)
-    // Threshold 2 filters 1-level GPU/capture dithering noise so idle desktop/Blender screens actually hit 0 kbps!
-    this.analyzeCtx.drawImage(frameSource, 0, 0, ANALYZE_WIDTH, ANALYZE_HEIGHT);
-    const imgData = this.analyzeCtx.getImageData(0, 0, ANALYZE_WIDTH, ANALYZE_HEIGHT);
-    const analysis = this.analyzer.analyze(imgData.data, 2);
-    this.wasmUsSum += analysis.analyzeUs;
-    this.wasmUsCount++;
-
-    // 2. Ask AdaptiveController for this frame's decision (including closed-loop actual output bitrate!)
+    // 0. Instant O(1) bailout when encoder or socket is already saturated — skip GPU->CPU getImageData readback!
     const realBuffered = this.ws?.bufferedAmount ?? 0;
     const effectiveBuffered = realBuffered + this.simQueueBytes;
     const effectiveViewers = this.opts.alwaysEncode ? Math.max(1, this.viewerCount) : this.viewerCount;
+    if (effectiveViewers > 0 && this.encoder.encodeQueueSize >= 2 && !(this.opts.source instanceof HTMLCanvasElement)) {
+      this.winDropped++;
+      return;
+    }
+
+    // 1. GPU-downsample to 160×90 & run WebAssembly frame analyzer (~50-90 µs!).
+    // During heavy live gaming (continuous high motion or GPU readback > 4 ms), stride readbacks dynamically
+    // (every 6–18 frames) so synchronous getImageData() never stalls a 99%-busy gaming GPU!
+    const isLiveTrack = !(this.opts.source instanceof HTMLCanvasElement);
+    const readbackStride =
+      !isLiveTrack || this.lastAnalysis === null
+        ? 1
+        : this.emaReadbackMs > 8
+          ? 18
+          : this.emaReadbackMs > 4
+            ? 10
+            : this.consecutiveHighMotion >= 4
+              ? 6
+              : 1;
+
+    let analysis: FrameAnalysis;
+    if (this.framesSinceAnalyze + 1 >= readbackStride || !this.lastAnalysis) {
+      const rbStart = performance.now();
+      this.analyzeCtx.drawImage(frameSource, 0, 0, ANALYZE_WIDTH, ANALYZE_HEIGHT);
+      const imgData = this.analyzeCtx.getImageData(0, 0, ANALYZE_WIDTH, ANALYZE_HEIGHT);
+      const rbMs = performance.now() - rbStart;
+      this.emaReadbackMs = this.emaReadbackMs === 0 ? rbMs : this.emaReadbackMs * 0.8 + rbMs * 0.2;
+      // Threshold 2 filters 1-level GPU/capture dithering noise so idle desktop/Blender screens actually hit 0 kbps!
+      analysis = this.analyzer.analyze(imgData.data, 2);
+      this.lastAnalysis = analysis;
+      this.framesSinceAnalyze = 0;
+      if (analysis.changedRatio > 0.22) this.consecutiveHighMotion++;
+      else this.consecutiveHighMotion = 0;
+      this.wasmUsSum += analysis.analyzeUs;
+      this.wasmUsCount++;
+    } else {
+      this.framesSinceAnalyze++;
+      analysis = { ...this.lastAnalysis, sceneCut: false, analyzeUs: 0 };
+    }
+
+    // 2. Ask AdaptiveController for this frame's decision (including closed-loop actual output bitrate!)
     const decision = this.controller.decide(
       analysis,
       {
@@ -526,8 +570,23 @@ export class HypeStreamPublisher {
 
   /** Live-switches encoder codec when a viewer joins/falls back and cannot decode the current codec. */
   private async reconcileViewerCodecs(viewerCodecs: string[]): Promise<void> {
+    this.viewerCodecs = viewerCodecs;
     if (this.stopped || this.switchingCodec || !this.selected || !viewerCodecs.length) return;
     if (viewerCodecs.includes(this.selected.codec)) return;
+    await this.switchCodec(viewerCodecs);
+  }
+
+  /** Switches live to a faster software codec (e.g. VP9 -> VP8) if CPU/GPU load keeps saturating the encoder. */
+  private async switchToFasterCodec(): Promise<void> {
+    if (this.stopped || this.switchingCodec || !this.selected) return;
+    if (this.selected.hardwareAcceleration === "prefer-hardware" || this.selected.codec === "vp8") return;
+    const allowed = this.viewerCodecs?.length ? this.viewerCodecs.filter((c) => c === "vp8") : ["vp8"];
+    if (!allowed.length) return;
+    await this.switchCodec(allowed, "vp8");
+  }
+
+  private async switchCodec(viewerCodecs: string[], preferredCodec?: string): Promise<void> {
+    if (this.stopped || this.switchingCodec || !this.selected) return;
     this.switchingCodec = true;
     try {
       const next = await selectEncoderCodec({
@@ -536,6 +595,7 @@ export class HypeStreamPublisher {
         framerate: this.targetFps,
         bitrate: Math.max(500_000, this.lastTargetBitrate),
         viewerCodecs,
+        preferredCodec,
       });
       if (!next || this.stopped || !this.encoder || this.encoder.state === "closed") return;
       this.selected = next;
@@ -589,8 +649,8 @@ export class HypeStreamPublisher {
     track.addEventListener("ended", onEnded);
 
     // Preferred zero-copy path: MediaStreamTrackProcessor (Chromium / Electron)
-    // Pace strictly to targetFps: 120/144/240 Hz monitors otherwise flood VideoEncoder and multiply bitrate 2.4x–4x!
-    const minFrameGapMs = (1000 / this.targetFps) * 0.92;
+    // Pace strictly to effectiveCaptureFps: prevents 120/144/240 Hz monitors from flooding the encoder AND
+    // backs off smoothly (60 -> 45 -> 30 fps) under heavy game CPU/GPU load instead of collapsing to 1 FPS!
     const MSTP = (globalThis as { MediaStreamTrackProcessor?: new (init: { track: MediaStreamTrack }) => { readable: ReadableStream<VideoFrame> } })
       .MediaStreamTrackProcessor;
     if (typeof MSTP === "function") {
@@ -604,6 +664,7 @@ export class HypeStreamPublisher {
             if (done || !frame) break;
             try {
               const now = performance.now();
+              const minFrameGapMs = (1000 / Math.max(15, this.effectiveCaptureFps)) * 0.92;
               if (now - this.lastCaptureAcceptMs < minFrameGapMs) continue;
               this.lastCaptureAcceptMs = now;
               this.processFrame(frame, frame.displayWidth || frame.codedWidth, frame.displayHeight || frame.codedHeight, now);
@@ -623,35 +684,76 @@ export class HypeStreamPublisher {
       return;
     }
 
-    // Fallback: hidden <video> + requestVideoFrameCallback (Firefox / Safari)
+    // Fallback: hidden <video> driven by an unthrottled Web Worker timer (avoids 1 FPS background-tab
+    // throttling on Firefox/Safari when the host alt-tabs into a fullscreen game!).
     const video = document.createElement("video");
     video.muted = true;
     video.playsInline = true;
     video.srcObject = this.opts.source;
     video.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;z-index:-1";
     document.body.append(video);
-    let handle = 0;
-    const tick = () => {
+    const sampleVideo = () => {
       if (this.stopped) return;
       const now = performance.now();
+      const minFrameGapMs = (1000 / Math.max(15, this.effectiveCaptureFps)) * 0.92;
       if (video.videoWidth > 0 && video.videoHeight > 0 && now - this.lastCaptureAcceptMs >= minFrameGapMs) {
         this.lastCaptureAcceptMs = now;
         this.processFrame(video, video.videoWidth, video.videoHeight, now);
       }
-      handle = video.requestVideoFrameCallback(tick);
     };
-    void video.play().then(() => {
-      if (!this.stopped) handle = video.requestVideoFrameCallback(tick);
-    }, () => {});
+    let worker: Worker | null = null;
+    let workerUrl: string | null = null;
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+    try {
+      const blob = new Blob([`setInterval(() => postMessage(0), 16);`], { type: "application/javascript" });
+      workerUrl = URL.createObjectURL(blob);
+      worker = new Worker(workerUrl);
+      worker.onmessage = sampleVideo;
+    } catch {
+      fallbackTimer = setInterval(sampleVideo, 16);
+    }
+    void video.play().catch(() => {});
     this.stopCapture = () => {
       track.removeEventListener("ended", onEnded);
-      video.cancelVideoFrameCallback(handle);
+      worker?.terminate();
+      if (workerUrl) URL.revokeObjectURL(workerUrl);
+      if (fallbackTimer) clearInterval(fallbackTimer);
       video.srcObject = null;
       video.remove();
     };
   }
 
   private emitStats(): void {
+    const avgEncodeMs = this.encodeMsCount > 0 ? this.encodeMsSum / this.encodeMsCount : 0;
+
+    // Self-healing CPU/GPU overload governor for heavy games:
+    // If encoder queue drops frames or software encode lags behind real-time, smoothly step capture FPS down
+    // (60 -> 45 -> 30 -> 24) and switch heavy software VP9 -> fast VP8 so the stream stays smooth instead of 1 FPS!
+    const isLiveTrack = !(this.opts.source instanceof HTMLCanvasElement);
+    if (isLiveTrack && this.viewerCount > 0) {
+      const overloaded = this.winDropped >= 4 || (avgEncodeMs > 18 && this.winEncoded > 0) || this.emaReadbackMs > 12;
+      if (overloaded) {
+        this.overloadedSeconds++;
+        this.clearSeconds = 0;
+        const minFps = this.kind === "camera" ? 15 : 24;
+        if (this.effectiveCaptureFps > minFps) {
+          this.effectiveCaptureFps = Math.max(minFps, Math.round(this.effectiveCaptureFps * 0.75));
+        }
+        if (this.overloadedSeconds >= 2) {
+          void this.switchToFasterCodec();
+        }
+      } else {
+        this.overloadedSeconds = 0;
+        if (this.winDropped === 0 && avgEncodeMs < 11 && this.emaReadbackMs < 5) {
+          this.clearSeconds++;
+          if (this.clearSeconds >= 2 && this.effectiveCaptureFps < this.targetFps) {
+            this.effectiveCaptureFps = Math.min(this.targetFps, this.effectiveCaptureFps + 10);
+            this.clearSeconds = 0;
+          }
+        }
+      }
+    }
+
     const stats: PublisherStats = {
       streamId: this.streamId,
       codec: this.selected?.codec ?? "none",
@@ -669,7 +771,7 @@ export class HypeStreamPublisher {
       qualityScore: this.lastQuality,
       viewerCount: this.opts.alwaysEncode ? Math.max(1, this.viewerCount) : this.viewerCount,
       wasmAnalyzeUs: this.wasmUsCount > 0 ? this.wasmUsSum / this.wasmUsCount : 0,
-      avgEncodeMs: this.encodeMsCount > 0 ? this.encodeMsSum / this.encodeMsCount : 0,
+      avgEncodeMs,
       staticSkipRatio: this.totalCaptured > 0 ? this.totalSkipped / this.totalCaptured : 0,
       refinementCount: this.refinementCount,
       keyFrameCount: this.keyFrameCount,

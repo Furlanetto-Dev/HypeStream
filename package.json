@@ -1,6 +1,6 @@
 {
   "name": "@furlanetto/hypestream",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zero-dependency 60 FPS screen sharing over WebSockets + WebCodecs + WebAssembly. Works everywhere including Discord Activities (no WebRTC required).",
   "keywords": [
     "screenshare",

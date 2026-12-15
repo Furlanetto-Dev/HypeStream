@@ -201,9 +201,15 @@ export class AdaptiveController {
             : 0.82;
         this.currentBitrateBps = Math.max(this.minBitrateBps, Math.round(this.currentBitrateBps * factor));
         // Only downscale resolution during high motion (games/video) so UI/text apps (Blender, IDEs) stay native 1080p!
+        // Also allow stepping down immediately when the host's CPU/GPU encoder is overloaded (`encoderBusy`).
         const downscaleThreshold = Math.min(1_350_000, Math.round(this.maxBitrateBps * 0.52));
-        const allowDownscale = congested && this.mode === "motion" && (analysis.changedRatio > 0.22 || uplinkSevere);
-        if (allowDownscale && this.currentBitrateBps < downscaleThreshold && this.ladderIndex < RESOLUTION_LADDER.length - 1) {
+        const allowDownscale =
+          congested && this.mode === "motion" && (analysis.changedRatio > 0.22 || uplinkSevere || encoderBusy);
+        if (
+          allowDownscale &&
+          (this.currentBitrateBps < downscaleThreshold || encoderBusy) &&
+          this.ladderIndex < RESOLUTION_LADDER.length - 1
+        ) {
           this.ladderIndex++;
         }
       } else {
@@ -256,10 +262,10 @@ export class AdaptiveController {
     }
 
     // 3. Drop frame cleanly if uplink or encoder is genuinely saturated (never let latency pile up).
-    if ((uplinkSevere || net.encodeQueueSize >= 4) && !this.forceKey) {
+    // Dropping a captured input frame BEFORE calling VideoEncoder.encode() never breaks the encoder's
+    // reference chain, so do NOT set forceKey=true here (which otherwise causes a 1 FPS keyframe death spiral!).
+    if ((uplinkSevere || net.encodeQueueSize >= 3) && !this.forceKey) {
       this.state = "congested";
-      // Dropping a base layer means we'll want a keyframe once clear if no SVC protection.
-      if (this.scalabilityMode === "none") this.forceKey = true;
       return {
         action: "drop",
         state: "congested",

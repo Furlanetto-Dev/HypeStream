@@ -97,13 +97,25 @@ export async function selectEncoderCodec(opts: {
   }
   const allowed = opts.viewerCodecs?.length ? candidates.filter((c) => opts.viewerCodecs!.includes(c)) : candidates;
 
-  for (const codec of allowed) {
-    // Try hardware acceleration first for H.264, then fall back to no-preference (allows crisp OpenH264 on Linux/headless
-    // instead of dropping straight to VP9 which crushes dark-mode UI colors).
-    const hwModes: HardwareAcceleration[] = codec.startsWith("avc1")
-      ? ["prefer-hardware", "no-preference"]
-      : ["no-preference"];
-    for (const hw of hwModes) {
+  // Pass 1: Prefer dedicated hardware encoders (NVENC/AMF/QuickSync) across all allowed codecs so heavy games
+  // don't starve CPU software encoders. VP9 hardware is tried first (universal decode on Linux/Windows/macOS),
+  // followed by H.264 hardware (NVENC/AMF/QSV) and VP8 hardware. If a viewer can't decode H.264 at runtime,
+  // ScreenRelay's live codec_caps negotiation seamlessly switches to VP9/VP8.
+  // Pass 2: Fall back to default/software encoders (`no-preference`) in VP9 → VP8 → H.264 order.
+  const hwOrder = ["vp09.00.41.08", "avc1.42E02A", "avc1.64002A", "vp8"];
+  const pass1 = allowed.slice().sort((a, b) => {
+    const ia = hwOrder.indexOf(a);
+    const ib = hwOrder.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  const passes: { list: string[]; hw: HardwareAcceleration }[] = [
+    { list: pass1, hw: "prefer-hardware" },
+    { list: allowed, hw: "no-preference" },
+  ];
+
+  for (const { list, hw } of passes) {
+    for (const codec of list) {
       for (const scalabilityMode of ["L1T2", "none"] as const) {
         const cfg = buildEncoderConfig({
           codec,

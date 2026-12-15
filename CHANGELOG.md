@@ -2,6 +2,16 @@
 
 All notable changes to `@furlanetto/hypestream` are documented in this file.
 
+## [0.2.2] - 2026-12-14
+
+### Fixed
+
+- **Heavy-game 1 FPS collapse eliminated:**
+  - Removed spurious `forceKey = true` on pre-encode `action: "drop"` in `AdaptiveController` (eliminates keyframe death spirals under encoder overload).
+  - Prefer dedicated hardware encoders (`prefer-hardware`: VP9 HW -> H.264 NVENC/AMF/QuickSync -> VP8 HW) before software fallbacks so heavy games don't starve CPU encoding.
+  - Added O(1) busy-encoder bailout before GPU->CPU `getImageData()` readback and adaptive WASM readback striding (up to 94% fewer GPU pipeline stalls during continuous 3D gaming).
+  - Added smooth adaptive capture FPS pacing (`60 -> 45 -> 30 -> 24 fps`) + automatic live fallback from heavy software VP9 to fast VP8 under sustained CPU load, plus a Web Worker timer for non-MSTP browsers to avoid background-tab throttling.
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed

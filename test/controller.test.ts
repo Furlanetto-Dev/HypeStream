@@ -197,4 +197,33 @@ describe("AdaptiveController 5-state machine", () => {
     }
     expect(recoveredHeight).toBe(1080);
   });
+
+  test("does not enter a keyframe death spiral when encodeQueueSize saturates during a heavy game", () => {
+    const ctrl = new AdaptiveController({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      targetFps: 60,
+      mode: "motion",
+      scalabilityMode: "none",
+    });
+    const heavyGame = makeAnalysis({ changedTiles: 140, changedRatio: 0.97, meanSad: 28 });
+    let forcedKeyFrames = 0;
+    let drops = 0;
+    let steppedDown = false;
+    for (let i = 0; i < 60; i++) {
+      const queue = i % 3 === 1 ? 4 : 2;
+      const d = ctrl.decide(
+        heavyGame,
+        { bufferedBytes: 0, encodeQueueSize: queue, congestionLevel: 0, viewerCount: 1 },
+        i * 16.67,
+      );
+      if (d.action === "drop") drops++;
+      if (d.action === "encode" && d.keyFrame) forcedKeyFrames++;
+      if (d.targetHeight < 1080) steppedDown = true;
+    }
+    // Previously forced 21 IDR keyframes in 1 second! Should only emit initial keyframe + resolution-step keyframes (<= 4).
+    expect(drops).toBeGreaterThan(0);
+    expect(steppedDown).toBe(true);
+    expect(forcedKeyFrames).toBeLessThanOrEqual(4);
+  });
 });
