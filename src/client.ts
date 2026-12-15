@@ -96,8 +96,16 @@ export interface ShareScreenOptions extends Omit<PublisherOptions, "wsUrl" | "so
   url: string;
   /** Optional existing MediaStream or HTMLCanvasElement; if omitted, prompts `getDisplayMedia()`. */
   source?: MediaStream | HTMLCanvasElement;
-  /** Request system/tab audio when opening `getDisplayMedia()` (default: `true`). */
+  /** Request window/tab audio when opening `getDisplayMedia()` (default: `true`). */
   audio?: boolean;
+  /**
+   * Controls whole-PC system audio loopback when capturing a full monitor (default: `"exclude"`).
+   * Keeping `"exclude"` avoids leaking voice apps like Discord into the screen share; Chrome 141+
+   * still captures isolated per-window and per-tab audio cleanly via `windowAudio: "window"`.
+   */
+  systemAudio?: "include" | "exclude";
+  /** Chrome 141+ Windows per-window audio isolation (default: `"window"` when `audio` is true). */
+  windowAudio?: "window" | "system" | "exclude";
   /** Ideal capture width when opening `getDisplayMedia()` (default: `1920`). */
   idealWidth?: number;
   /** Ideal capture height when opening `getDisplayMedia()` (default: `1080`). */
@@ -128,6 +136,8 @@ export async function shareScreen(options: ShareScreenOptions): Promise<ShareScr
     url,
     source: providedSource,
     audio = true,
+    systemAudio = "exclude",
+    windowAudio,
     idealWidth = 1920,
     idealHeight = 1080,
     onStopped,
@@ -135,18 +145,27 @@ export async function shareScreen(options: ShareScreenOptions): Promise<ShareScr
   } = options;
 
   let ownedStream: MediaStream | null = null;
+  const displayOpts = {
+    video: {
+      width: { ideal: idealWidth },
+      height: { ideal: idealHeight },
+      frameRate: { ideal: rest.targetFps ?? 60 },
+    },
+    audio: audio
+      ? {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          restrictOwnAudio: true,
+        }
+      : false,
+    systemAudio: audio ? systemAudio : "exclude",
+    windowAudio: audio ? (windowAudio ?? "window") : "exclude",
+    selfBrowserSurface: "exclude",
+    surfaceSwitching: "include",
+  } as DisplayMediaStreamOptions;
   const source: MediaStream | HTMLCanvasElement =
-    providedSource ??
-    (ownedStream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        width: { ideal: idealWidth },
-        height: { ideal: idealHeight },
-        frameRate: { ideal: rest.targetFps ?? 60 },
-      },
-      audio: audio
-        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-        : false,
-    }));
+    providedSource ?? (ownedStream = await navigator.mediaDevices.getDisplayMedia(displayOpts));
 
   const releaseOwnedTracks = () => {
     if (!ownedStream) return;
